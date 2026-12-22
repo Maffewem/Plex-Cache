@@ -3,9 +3,9 @@
 The version is shown on the status page (`/plexcache/`) and by
 `python3 /opt/plex-precache/plex_precache.py --version`.
 
-## 1.4.2 (22 Dec 2026)
+## 1.4.3 (22 Dec 2026)
 
-- Updates now install published releases (version tags such as `v1.4.2`) instead of whatever is newest on `main`.
+- Updates now install published releases (version tags such as `v1.4.3`) instead of whatever is newest on `main`.
 - A media server that isn't in `known_hosts` has to be confirmed before Plex-Cache connects to it. The status page shows its fingerprints with a box to tick; `plex-cache-switch` prints them and takes `--trust-host`. Existing mounts keep working, and Health says if the server's identity isn't being checked.
 - Fixed: `plex-cache-switch` could stop part-way when run again after a first switch.
 - Two settings saves at the same moment can no longer mix, and settings that don't load are put back.
