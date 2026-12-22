@@ -8,6 +8,8 @@
 # With no other options it reads the server, user, path, port and key from the
 # SSHFS mount and /etc/fstab. Give them yourself with:
 #   --sftp user@host:/path --ssh-key /root/.ssh/key [--ssh-port 22] [--mountpoint /data]
+#   --trust-host SHA256:...   the server's host key fingerprint(s), comma-separated, when it
+#                      isn't in known_hosts yet; without this it prints them and stops
 #   --configure-only   write the rclone settings but leave the mounts alone
 #
 # The switch only happens if rclone can list the same folder SSHFS shows. If the
@@ -20,7 +22,10 @@ ENV_FILE=$CONF_DIR/rclone-mount.env
 RCLONE_CONF=$CONF_DIR/rclone.conf
 UNIT=/etc/systemd/system/plex-cache-mount.service
 STATUS_FILE=/opt/plex-precache/last-switch
-MODE=switch SFTP="" SSH_KEY="" SSH_PORT="" MOUNT_AT="" CONFIGURE_ONLY=0
+MODE=switch SFTP="" SSH_KEY="" SSH_PORT="" MOUNT_AT="" CONFIGURE_ONLY=0 TRUST_HOST="" ARGS=""
+for a in "$@"; do  # to repeat the command in messages
+  [ "$a" = --check ] || ARGS="${ARGS:+$ARGS }$(printf '%q' "$a")"
+done
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -30,8 +35,9 @@ while [ $# -gt 0 ]; do
     --ssh-key) SSH_KEY="$2"; shift ;;
     --ssh-port) SSH_PORT="$2"; shift ;;
     --mountpoint) MOUNT_AT="$2"; shift ;;
+    --trust-host) TRUST_HOST="$2"; shift ;;
     --configure-only) CONFIGURE_ONLY=1 ;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
   shift
@@ -169,19 +175,34 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 chown "$RUN_USER": "$TMP"
 
-write_conf() {  # dest key_file known_hosts_copy; sets KNOWN_HOSTS_SRC
-  local kh=""
-  KNOWN_HOSTS_SRC=""
-  for f in "$(dirname "$KEY")/known_hosts" /root/.ssh/known_hosts ${MASTER:+"/home/$MASTER/.ssh/known_hosts"}; do
-    if [ -f "$f" ] && { ssh-keygen -F "$SFTP_HOST" -f "$f" >/dev/null 2>&1 \
-                        || ssh-keygen -F "[$SFTP_HOST]:$SSH_PORT" -f "$f" >/dev/null 2>&1 \
-                        || grep -qE "(^|,|\[)${SFTP_HOST}[],[:space:]]" "$f"; }; then
-      KNOWN_HOSTS_SRC="$f"
-      install -m 644 "$f" "$3"
-      kh="known_hosts_file = $3"
-      break
-    fi
+# The server has to be in a known_hosts file, or be confirmed with --trust-host, so
+# nobody in between can pose as it. HOSTS is root's own folder, unlike $TMP.
+HOSTS="$(mktemp -d)"
+trap 'rm -rf "$TMP" "$HOSTS"' EXIT
+HOST_NAME="$SFTP_HOST"
+[ "$SSH_PORT" = 22 ] || HOST_NAME="[$SFTP_HOST]:$SSH_PORT"
+KEY_DIRS=()
+for k in "${CANDIDATES[@]}"; do KEY_DIRS+=("$(dirname "$k")/known_hosts"); done
+for f in "${KEY_DIRS[@]}" /root/.ssh/known_hosts ${MASTER:+"/home/$MASTER/.ssh/known_hosts"} "$CONF_DIR/known_hosts"; do
+  if [ -f "$f" ] && ssh-keygen -F "$HOST_NAME" -f "$f" >/dev/null 2>&1; then
+    cat "$f" > "$HOSTS/known_hosts"
+    break
+  fi
+done
+if [ ! -s "$HOSTS/known_hosts" ]; then
+  ssh-keyscan -T 10 -p "$SSH_PORT" "$SFTP_HOST" 2>/dev/null | grep -v '^#' > "$HOSTS/scan" || true
+  [ -s "$HOSTS/scan" ] || fail "Couldn't connect to $SFTP_HOST on port $SSH_PORT to read its host key. Nothing was changed."
+  FPS="$(ssh-keygen -lf "$HOSTS/scan" | awk '{print $2}' | sort -u)"
+  for fp in $FPS; do
+    case ",$TRUST_HOST," in *",$fp,"*) ;; *)
+      fail "$SFTP_HOST hasn't been confirmed as your media server. Compare its fingerprints with 'ssh-keygen -lf' on /etc/ssh/ssh_host_*_key.pub there; if they match, run: sudo plex-cache-switch${ARGS:+ $ARGS} --trust-host $(paste -sd, <<<"$FPS"). Nothing was changed." ;;
+    esac
   done
+  cp "$HOSTS/scan" "$HOSTS/known_hosts"
+fi
+
+write_conf() {  # dest key_file known_hosts_copy
+  install -m 644 "$HOSTS/known_hosts" "$3"
   cat > "$1" <<RCONF
 [plexcache-sftp]
 type = sftp
@@ -189,7 +210,7 @@ host = $SFTP_HOST
 user = $SFTP_USER
 port = $SSH_PORT
 key_file = $2
-$kh
+known_hosts_file = $3
 shell_type = unix
 md5sum_command = none
 sha1sum_command = none
@@ -204,7 +225,7 @@ list_remote() {  # conf -> folder names, one per line
     --retries 1 --low-level-retries 1 "plexcache-sftp:$SFTP_PATH" 2>"$TMP/err" | sed 's|/$||'
 }
 
-KEY="" KNOWN_HOSTS_SRC="" REMOTE_LIST=""
+KEY="" REMOTE_LIST=""
 for k in "${CANDIDATES[@]}"; do
   [ -f "$k" ] || continue
   install -m 600 -o "$RUN_USER" -g "$RUN_USER" "$k" "$TMP/key"
@@ -243,7 +264,6 @@ write_conf "$RCLONE_CONF" "$CONF_DIR/ssh_key" "$CONF_DIR/known_hosts"
 set_env REMOTE "plexcache-sftp:$SFTP_PATH"
 set_env RCLONE_CONFIG "$RCLONE_CONF"
 set_env MOUNTPOINT "$MOUNTPOINT"
-[ -n "$KNOWN_HOSTS_SRC" ] || echo "Note: no known_hosts entry for $SFTP_HOST; rclone won't verify its host key." >&2
 if [ "$CONFIGURE_ONLY" -eq 1 ] || [ "$(fstype)" = fuse.rclone ]; then
   say "Saved the rclone settings for $SFTP_USER@$SFTP_HOST:$SFTP_PATH."
   exit 0
@@ -252,7 +272,7 @@ fi
 # ---- Switch -----------------------------------------------------------------------
 WAS_SSHFS=0
 [ "$(fstype)" = fuse.sshfs ] && WAS_SSHFS=1
-trap 'rm -rf "$TMP"; systemctl start plexmediaserver 2>/dev/null || true' EXIT
+trap 'rm -rf "$TMP" "$HOSTS"; systemctl start plexmediaserver 2>/dev/null || true' EXIT
 say "Switching $MOUNTPOINT to the cached mount (Plex pauses for a moment)..."
 systemctl stop plexmediaserver 2>/dev/null || true
 if [ -n "$(fstab_sshfs)" ]; then

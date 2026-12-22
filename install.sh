@@ -25,7 +25,7 @@ RUN_USER=""
 OPT_CACHE_SIZE=""
 OPT_CACHE_PERCENT=""
 OPT_MIN_FREE=""
-SFTP="" SSH_KEY="" SSH_PORT="" MOUNT_AT="" REPLACE_SSHFS=0 UPDATE=0 SWITCH_FAILED=0
+SFTP="" SSH_KEY="" SSH_PORT="" TRUST_HOST="" MOUNT_AT="" REPLACE_SSHFS=0 UPDATE=0 SWITCH_FAILED=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --with-mount) WITH_MOUNT=1 ;;
@@ -36,6 +36,7 @@ while [ $# -gt 0 ]; do
     --sftp) SFTP="$2"; WITH_MOUNT=1; shift ;;
     --ssh-key) SSH_KEY="$2"; shift ;;
     --ssh-port) SSH_PORT="$2"; shift ;;
+    --trust-host) TRUST_HOST="$2"; shift ;;
     --mountpoint) MOUNT_AT="$2"; shift ;;
     --replace-sshfs) REPLACE_SSHFS=1 ;;
     # Used by plex-cache-update: refresh the installed files, keep every setting.
@@ -203,6 +204,7 @@ safe_dir() {  # path -> ok when it isn't a system folder
     [ -n "$SFTP" ] && SWITCH+=(--sftp "$SFTP")
     [ -n "$SSH_KEY" ] && SWITCH+=(--ssh-key "$SSH_KEY")
     [ -n "$SSH_PORT" ] && SWITCH+=(--ssh-port "$SSH_PORT")
+    [ -n "$TRUST_HOST" ] && SWITCH+=(--trust-host "$TRUST_HOST")
     [ -n "$MOUNT_AT" ] && SWITCH+=(--mountpoint "$MOUNT_AT")
     [ "$REPLACE_SSHFS" -eq 1 ] || SWITCH+=(--configure-only)
     "${SWITCH[@]}" || SWITCH_FAILED=1
