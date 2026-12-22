@@ -40,7 +40,7 @@ LEAVES = """<MediaContainer>
 
 class ParseTests(unittest.TestCase):
     def test_sessions(self):
-        s = pp.parse_sessions(ET.fromstring(SESSIONS))
+        s, _ = pp.parse_sessions(ET.fromstring(SESSIONS))
         self.assertEqual(len(s), 2)
         self.assertEqual(s[0]["file"], "/data/tv/Show/S01E02.mkv")
         self.assertEqual(s[0]["show_key"], "100")
@@ -49,7 +49,7 @@ class ParseTests(unittest.TestCase):
         self.assertIsNone(s[1]["state"])
 
     def test_plex_delivery_rate(self):
-        direct, trans = pp.parse_sessions(ET.fromstring(SESSIONS))
+        (direct, trans), _ = pp.parse_sessions(ET.fromstring(SESSIONS))
         self.assertEqual((direct["decision"], direct["send_kbps"]), ("direct play", 14000))
         self.assertEqual(pp.plex_rate_text(direct, 1_666_000),
                          "Plex: direct play, reading about 14 Mbps from the file, "
@@ -399,7 +399,7 @@ class StopAbandonedTests(unittest.TestCase):
             'grandparentTitle="Band" duration="200000" viewOffset="1000">'
             '<Media><Part file="/m/Band/song.flac" size="30000000"/></Media>'
             '<Player state="playing"/></Track></MediaContainer>')
-        s = pp.parse_sessions(root)
+        s, _ = pp.parse_sessions(root)
         self.assertEqual([(x["file"], x["type"], x["title"]) for x in s],
                          [("/m/Band/song.flac", "track", "Band")])
 
@@ -913,6 +913,65 @@ class ShellScriptTests(unittest.TestCase):
         out = subprocess.run(["bash", "-c", fn + '\nfor v in 25G 512M 1T 10.5G; do to_gb $v; done'],
                              capture_output=True, text=True)
         self.assertEqual(out.stdout.split(), ["25", "0", "1024", "10"])
+
+
+class SkippedTests(unittest.TestCase):
+    ITEM = """<MediaContainer><Video ratingKey="7" title="Film">
+      <Media id="1"><Part id="11" file="/m/Film 1080p.mkv" size="100"/></Media>
+      <Media id="2"><Part id="22" file="/m/Film 4K.mkv" size="400"/></Media></Video></MediaContainer>"""
+
+    class FakePlex:
+        def __init__(self, sessions, item=None):
+            self.sessions, self.item, self.calls = sessions, item, []
+
+        def get(self, path):
+            self.calls.append(path)
+            if path == "/status/sessions":
+                return ET.fromstring(self.sessions)
+            if self.item is None:
+                raise OSError("HTTP Error 404: Not Found")
+            return ET.fromstring(self.item)
+
+    def test_transcode_without_file_is_looked_up(self):
+        plex = self.FakePlex(
+            """<MediaContainer><Video ratingKey="7" type="movie" title="Film" duration="1000">
+            <Media id="2" selected="1"><Part id="22" decision="transcode"/></Media>
+            <Player state="playing"/><TranscodeSession videoDecision="transcode"/>
+            </Video></MediaContainer>""", self.ITEM)
+        cfg = pp.Config(None)
+        pf = pp.Prefetcher(cfg)
+        pp.poll_once(plex, cfg, pf)
+        pp.poll_once(plex, cfg, pf)
+        self.assertEqual([(s["file"], s["size"]) for s in pf.sessions], [("/m/Film 4K.mkv", 400)])
+        self.assertEqual(pf.skipped, [])
+        self.assertEqual(plex.calls.count("/library/metadata/7"), 1)  # looked up once
+
+    def test_selected_version_is_used(self):
+        item = self.ITEM.replace('<Media id="2">', '<Media id="2" selected="1">')
+        s, _ = pp.parse_sessions(ET.fromstring(item))
+        self.assertEqual(s[0]["file"], "/m/Film 4K.mkv")
+
+    def test_skipped_items_say_why_on_the_page(self):
+        plex = self.FakePlex("""<MediaContainer>
+            <Video ratingKey="9" live="1" title="News"><Media><Part/></Media></Video>
+            <Video ratingKey="abc" title="Trailer"/>
+            <Video ratingKey="8" title="&lt;b&gt;Gone"><Player state="playing" title="TV"/></Video>
+            <Photo ratingKey="5" title="Pic"/></MediaContainer>""")
+        cfg = pp.Config(None)
+        pf = pp.Prefetcher(cfg)
+        pp.poll_once(plex, cfg, pf)
+        self.assertEqual([(x["title"], x["level"]) for x in pf.skipped],
+                         [("News", "info"), ("Trailer", "info"), ("<b>Gone", "warn"), ("Pic", "info")])
+        page = pp.render_status(pp.status_data(cfg, pf))
+        for text in ("Live TV", "Not in your Plex library", "404", "&lt;b&gt;Gone", "Not pre-cached"):
+            self.assertIn(text, page)
+        self.assertNotIn("<b>Gone", page)
+
+    def test_failed_read_is_reported(self):
+        d = {"jobs": [], "failed": {"/m/a.mkv": "Input/output error"}}
+        out = pp.stream_health({"file": "/m/a.mkv", "state": "playing"}, d)
+        self.assertEqual(out["level"], pp.BAD)
+        self.assertIn("Input/output error", out["detail"])
 
 
 class VersionTests(unittest.TestCase):

@@ -3,6 +3,12 @@
 The version is shown on the status page (`/plexcache/`) and by
 `python3 /opt/plex-precache/plex_precache.py --version`.
 
+## 1.4.2 (22 Dec 2026)
+
+- Fixed: something playing could be missing from the page, and never pre-cached, when Plex didn't include the file's location (which can happen while transcoding). The file is now looked up in the Plex library.
+- Fixed: for items with several versions, the first version could be pre-cached instead of the one playing.
+- Anything playing that isn't pre-cached is now listed under Streams with the reason, such as live TV, a file that can't be found or a read that failed.
+
 ## 1.4.1 (23 Oct 2026)
 
 Security fixes:
