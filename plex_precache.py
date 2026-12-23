@@ -40,7 +40,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 __version__ = "1.4.3"
-__released__ = "2026-12-23"
+__released__ = "2026-12-22"
 
 log = logging.getLogger("plex-precache")
 

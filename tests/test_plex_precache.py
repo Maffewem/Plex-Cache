@@ -988,41 +988,6 @@ class ShellScriptTests(unittest.TestCase):
         self.assertEqual(out.stdout.split(), ["25", "0", "1024", "10"])
 
 
-class ReleaseTests(unittest.TestCase):
-    """Updates come from vX.Y.Z tags only."""
-
-    def check(self, tags, code=0):
-        out = "".join(f"abc\trefs/tags/{t}\n" for t in tags)
-        with mock.patch.object(pp.subprocess, "run",
-                               return_value=mock.Mock(returncode=code, stdout=out)):
-            return pp.check_for_update()
-
-    def test_check_uses_the_highest_tag(self):
-        self.assertIn("No releases", self.check([]))
-        self.assertIn("Version 99.10.0 is available", self.check(["v99.9.0", "v99.10.0", "vNext"]))
-        self.assertIn("latest version", self.check([f"v{pp.__version__}"]))
-        self.assertIn("newer than", self.check(["v0.1.0", "v99.0.0-beta"]))
-        with self.assertRaises(pp.SettingsError):
-            self.check([], code=128)
-
-    def test_updater_script_check(self):
-        script = os.path.join(os.path.dirname(__file__), "..", "plex-cache-update")
-        with tempfile.TemporaryDirectory() as d:
-            def git(*args):
-                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
-                                "-C", d, *args], check=True, capture_output=True)
-
-            def check():
-                return subprocess.run(["bash", script, "--check"], capture_output=True, text=True,
-                                      env=dict(os.environ, PLEX_CACHE_REPO=d)).stdout
-            git("init", "-q")
-            git("commit", "-q", "--allow-empty", "-m", "x")
-            self.assertIn("No releases", check())
-            git("tag", "v99.9.0")
-            git("tag", "v99.10.0")
-            self.assertIn("Update available: 99.10.0", check())
-
-
 class SkippedTests(unittest.TestCase):
     ITEM = """<MediaContainer><Video ratingKey="7" title="Film">
       <Media id="1"><Part id="11" file="/m/Film 1080p.mkv" size="100"/></Media>
@@ -1080,6 +1045,41 @@ class SkippedTests(unittest.TestCase):
         out = pp.stream_health({"file": "/m/a.mkv", "state": "playing"}, d)
         self.assertEqual(out["level"], pp.BAD)
         self.assertIn("Input/output error", out["detail"])
+
+
+class ReleaseTests(unittest.TestCase):
+    """Updates come from vX.Y.Z tags only."""
+
+    def check(self, tags, code=0):
+        out = "".join(f"abc\trefs/tags/{t}\n" for t in tags)
+        with mock.patch.object(pp.subprocess, "run",
+                               return_value=mock.Mock(returncode=code, stdout=out)):
+            return pp.check_for_update()
+
+    def test_check_uses_the_highest_tag(self):
+        self.assertIn("No releases", self.check([]))
+        self.assertIn("Version 99.10.0 is available", self.check(["v99.9.0", "v99.10.0", "vNext"]))
+        self.assertIn("latest version", self.check([f"v{pp.__version__}"]))
+        self.assertIn("newer than", self.check(["v0.1.0", "v99.0.0-beta"]))
+        with self.assertRaises(pp.SettingsError):
+            self.check([], code=128)
+
+    def test_updater_script_check(self):
+        script = os.path.join(os.path.dirname(__file__), "..", "plex-cache-update")
+        with tempfile.TemporaryDirectory() as d:
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                "-C", d, *args], check=True, capture_output=True)
+
+            def check():
+                return subprocess.run(["bash", script, "--check"], capture_output=True, text=True,
+                                      env=dict(os.environ, PLEX_CACHE_REPO=d)).stdout
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "x")
+            self.assertIn("No releases", check())
+            git("tag", "v99.9.0")
+            git("tag", "v99.10.0")
+            self.assertIn("Update available: 99.10.0", check())
 
 
 class VersionTests(unittest.TestCase):
