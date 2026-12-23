@@ -3,13 +3,19 @@
 The version is shown on the status page (`/plexcache/`) and by
 `python3 /opt/plex-precache/plex_precache.py --version`.
 
-## 1.4.3 (22 Dec 2026)
+## 1.4.3 (23 Dec 2026)
 
 - Updates now install published releases (version tags such as `v1.4.3`) instead of whatever is newest on `main`.
 - A media server that isn't in `known_hosts` has to be confirmed before Plex-Cache connects to it. The status page shows its fingerprints with a box to tick; `plex-cache-switch` prints them and takes `--trust-host`. Existing mounts keep working, and Health says if the server's identity isn't being checked.
 - Fixed: `plex-cache-switch` could stop part-way when run again after a first switch.
 - Two settings saves at the same moment can no longer mix, and settings that don't load are put back.
 - "Pre-cache now" stops queueing when the cache would be full and says how many files didn't fit. Upcoming episodes also allow for downloads already queued.
+
+## 1.4.2 (22 Dec 2026)
+
+- Fixed: something playing could be missing from the page, and never pre-cached, when Plex didn't include the file's location (which can happen while transcoding). The file is now looked up in the Plex library.
+- Fixed: for items with several versions, the first version could be pre-cached instead of the one playing.
+- Anything playing that isn't pre-cached is now listed under Streams with the reason, such as live TV, a file that can't be found or a read that failed.
 
 ## 1.4.1 (23 Oct 2026)
 
