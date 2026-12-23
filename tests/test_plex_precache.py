@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import xml.etree.ElementTree as ET
@@ -147,7 +148,8 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(data["jobs"][0]["kind"], "next episode")
             self.assertEqual(data["jobs"][0]["state"], "queued")
             page = pp.render_status(data)
-            self.assertIn("&lt;i&gt;ep.mkv", page)
+            self.assertIn("&lt;i&gt;ep", page)
+            self.assertNotIn("<i>ep", page)
             self.assertIn("Show &amp; Co", page)
             self.assertIn("of 16G", page)
             self.assertIn("<link rel=icon href=\"data:image/svg+xml,", page)
@@ -988,41 +990,6 @@ class ShellScriptTests(unittest.TestCase):
         self.assertEqual(out.stdout.split(), ["25", "0", "1024", "10"])
 
 
-class ReleaseTests(unittest.TestCase):
-    """Updates come from vX.Y.Z tags only."""
-
-    def check(self, tags, code=0):
-        out = "".join(f"abc\trefs/tags/{t}\n" for t in tags)
-        with mock.patch.object(pp.subprocess, "run",
-                               return_value=mock.Mock(returncode=code, stdout=out)):
-            return pp.check_for_update()
-
-    def test_check_uses_the_highest_tag(self):
-        self.assertIn("No releases", self.check([]))
-        self.assertIn("Version 99.10.0 is available", self.check(["v99.9.0", "v99.10.0", "vNext"]))
-        self.assertIn("latest version", self.check([f"v{pp.__version__}"]))
-        self.assertIn("newer than", self.check(["v0.1.0", "v99.0.0-beta"]))
-        with self.assertRaises(pp.SettingsError):
-            self.check([], code=128)
-
-    def test_updater_script_check(self):
-        script = os.path.join(os.path.dirname(__file__), "..", "plex-cache-update")
-        with tempfile.TemporaryDirectory() as d:
-            def git(*args):
-                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
-                                "-C", d, *args], check=True, capture_output=True)
-
-            def check():
-                return subprocess.run(["bash", script, "--check"], capture_output=True, text=True,
-                                      env=dict(os.environ, PLEX_CACHE_REPO=d)).stdout
-            git("init", "-q")
-            git("commit", "-q", "--allow-empty", "-m", "x")
-            self.assertIn("No releases", check())
-            git("tag", "v99.9.0")
-            git("tag", "v99.10.0")
-            self.assertIn("Update available: 99.10.0", check())
-
-
 class SkippedTests(unittest.TestCase):
     ITEM = """<MediaContainer><Video ratingKey="7" title="Film">
       <Media id="1"><Part id="11" file="/m/Film 1080p.mkv" size="100"/></Media>
@@ -1080,6 +1047,233 @@ class SkippedTests(unittest.TestCase):
         out = pp.stream_health({"file": "/m/a.mkv", "state": "playing"}, d)
         self.assertEqual(out["level"], pp.BAD)
         self.assertIn("Input/output error", out["detail"])
+
+
+class ReleaseTests(unittest.TestCase):
+    """Updates come from vX.Y.Z tags only."""
+
+    def check(self, tags, code=0):
+        out = "".join(f"abc\trefs/tags/{t}\n" for t in tags)
+        with mock.patch.object(pp.subprocess, "run",
+                               return_value=mock.Mock(returncode=code, stdout=out)):
+            return pp.check_for_update()
+
+    def test_check_uses_the_highest_tag(self):
+        self.assertIn("No releases", self.check([]))
+        self.assertIn("Version 99.10.0 is available", self.check(["v99.9.0", "v99.10.0", "vNext"]))
+        self.assertIn("latest version", self.check([f"v{pp.__version__}"]))
+        self.assertIn("newer than", self.check(["v0.1.0", "v99.0.0-beta"]))
+        with self.assertRaises(pp.SettingsError):
+            self.check([], code=128)
+
+    def test_updater_script_check(self):
+        script = os.path.join(os.path.dirname(__file__), "..", "plex-cache-update")
+        with tempfile.TemporaryDirectory() as d:
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                "-C", d, *args], check=True, capture_output=True)
+
+            def check():
+                return subprocess.run(["bash", script, "--check"], capture_output=True, text=True,
+                                      env=dict(os.environ, PLEX_CACHE_REPO=d)).stdout
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "x")
+            self.assertIn("No releases", check())
+            git("tag", "v99.9.0")
+            git("tag", "v99.10.0")
+            self.assertIn("Update available: 99.10.0", check())
+
+
+class TitleTests(unittest.TestCase):
+    def test_names_from_files(self):
+        m = pp.meta_from_path("/SB/TV/The Expanse/Season 2/The.Expanse.S02E03.1080p.mkv")
+        self.assertEqual((m["title"], m["ep"]), ("The Expanse", "S2 E3"))
+        m = pp.meta_from_path("/SB/TV/Severance/Severance - S01E01 - Good News About Hell.mkv")
+        self.assertEqual((m["title"], m["ep"], m["sub"]), ("Severance", "S1 E1", "Good News About Hell"))
+        m = pp.meta_from_path("/SB/Movies/Se7en.1995.1080p.BluRay.mkv")
+        self.assertEqual((m["title"], m["sub"]), ("Se7en", "1995"))
+
+    def test_names_from_plex(self):
+        v = ET.fromstring('<Video type="episode" title="Static" grandparentTitle="The Expanse" '
+                          'parentIndex="2" index="3" grandparentThumb="/library/metadata/9/thumb/12"/>')
+        m = pp.meta_from_xml(v)
+        self.assertEqual((m["title"], m["ep"], m["sub"], m["thumb"]),
+                         ("The Expanse", "S2 E3", "Static", "/library/metadata/9/thumb/12"))
+        # Only Plex's own artwork paths are passed through.
+        v = ET.fromstring('<Video type="movie" title="X" thumb="http://evil/x.jpg"/>')
+        self.assertEqual(pp.meta_from_xml(v)["thumb"], "")
+
+    def test_poster_rejects_other_paths(self):
+        plex = mock.Mock()
+        self.assertIsNone(pp.poster(plex, "/library/sections/1/all"))
+        self.assertIsNone(pp.poster(plex, "/library/metadata/1/thumb/2?x=1"))
+        plex.get_bytes.assert_not_called()
+        plex.get_bytes.return_value = b"\xff\xd8 jpeg"
+        self.assertEqual(pp.poster(plex, "/library/metadata/1/thumb/2"), b"\xff\xd8 jpeg")
+
+
+class QueueControlTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = pp.Config(None)
+        self.cfg.require_cache_mount = False
+        self.cfg.cache_dir = ""
+        self.pf = pp.Prefetcher(self.cfg)
+        self.paths = []
+        for n in "abc":
+            p = os.path.join(self.tmp.name, n + ".mkv")
+            with open(p, "wb") as f:
+                f.write(b"x" * 1000)
+            self.paths.append(p)
+            self.pf.submit(p, prio=pp.PRIO_MANUAL)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_cancel_stops_requeueing(self):
+        self.assertTrue(self.pf.cancel(self.paths[0]))
+        self.assertNotIn(self.paths[0], self.pf.active)
+        self.assertFalse(self.pf.submit(self.paths[0], prio=pp.PRIO_NEXT))
+        self.assertTrue(self.pf.submit(self.paths[0], prio=pp.PRIO_MANUAL))  # asked again
+
+    def test_do_first_and_positions(self):
+        self.assertTrue(self.pf.do_first(self.paths[2]))
+        rows = self.pf.snapshot()["jobs"]
+        self.assertEqual(rows[0]["path"], self.paths[2])
+        self.assertEqual([r["place"] for r in rows], [1, 2, 3])
+        self.assertEqual(rows[1]["kind"], "you asked")
+        self.assertEqual(self.pf.cancel_waiting(), 3)
+
+    def test_pause_holds_workers(self):
+        self.pf.set_paused(True)
+        self.pf.ensure_workers()
+        time.sleep(0.3)
+        self.assertEqual(len(self.pf.active), 3)
+        self.pf.set_paused(False)
+        deadline = time.time() + 5
+        while self.pf.active and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.pf.active, {})
+        self.pf.shutdown()
+
+    def test_status_page_buttons(self):
+        data = pp.status_data(self.cfg, self.pf)
+        page = pp.render_status(data, "x", token="tok")
+        self.assertIn("action=job/first", page)
+        self.assertIn("action=jobs/cancel-waiting", page)
+        self.assertNotIn("action=job/first", pp.render_status(data))  # read-only page
+
+
+class CacheContentsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.media = os.path.join(d, "SB")
+        cache = os.path.join(d, "cache")
+        self.vfs = os.path.join(cache, "vfs", "box", "data")
+        self.meta = os.path.join(cache, "vfsMeta", "box", "data")
+        for rel, n in (("TV/Show/Season 1/Show - S01E01.mkv", 8192), ("Film (2020).mkv", 4096)):
+            for base, data in ((self.vfs, b"x" * n), (self.meta, b"{}")):
+                p = os.path.join(base, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as f:
+                    f.write(data)
+        env = os.path.join(d, "env")
+        with open(env, "w") as f:
+            f.write(f"REMOTE=box:/data\nMOUNTPOINT={self.media}\nCACHE_DIR={cache}\n")
+        self.cfg = pp.Config(None)
+        self.cfg.mount_env = env
+        self.cfg.cache_dir = cache
+        self.pf = pp.Prefetcher(self.cfg)
+        pp._contents_cache.clear()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_lists_and_groups(self):
+        c = pp.cache_contents(self.cfg)
+        paths = sorted(f["path"] for f in c["files"])
+        self.assertEqual(paths, [os.path.join(self.media, "Film (2020).mkv"),
+                                 os.path.join(self.media, "TV/Show/Season 1/Show - S01E01.mkv")])
+        page = pp.render_status(pp.status_data(self.cfg, self.pf), "x", "tok", c)
+        self.assertIn("data-title='show'", page)
+        self.assertIn("action=cache/remove", page)
+
+    def test_remove_waits_for_nothing_playing(self):
+        film = os.path.join(self.media, "Film (2020).mkv")
+        self.pf.sessions = [{"path": "/elsewhere"}]
+        with mock.patch.object(pp, "can_restart_mount", return_value=True), \
+                mock.patch.object(pp, "systemctl_restart", return_value=True) as restart:
+            msg = pp.queue_removal(self.cfg, self.pf, [film])
+            self.assertIn("when nothing is playing", msg)
+            restart.assert_not_called()
+            self.assertTrue(os.path.exists(os.path.join(self.vfs, "Film (2020).mkv")))
+            self.pf.sessions = []
+            self.assertIn("Removed 1 file", pp.process_removals(self.cfg, self.pf))
+            restart.assert_called_once_with("plex-cache-mount")
+        self.assertFalse(os.path.exists(os.path.join(self.vfs, "Film (2020).mkv")))
+        self.assertFalse(os.path.exists(os.path.join(self.meta, "Film (2020).mkv")))
+        self.assertEqual(self.pf.removals, [])
+        self.assertFalse(self.pf.hold.is_set())
+
+    def test_remove_refuses_unknown_paths_and_no_restart(self):
+        with self.assertRaises(pp.SettingsError):
+            pp.queue_removal(self.cfg, self.pf, ["/etc/passwd"])
+        film = os.path.join(self.media, "Film (2020).mkv")
+        with mock.patch.object(pp, "can_restart_mount", return_value=False):
+            with self.assertRaises(pp.SettingsError):
+                pp.queue_removal(self.cfg, self.pf, [film])
+        self.assertTrue(os.path.exists(os.path.join(self.vfs, "Film (2020).mkv")))
+
+
+class LibrarySearchTests(unittest.TestCase):
+    class FakePlex:
+        def get(self, path):
+            if path.startswith("/hubs/search"):
+                return ET.fromstring(
+                    '<MediaContainer><Hub type="show"><Directory ratingKey="5" type="show" '
+                    'title="Show" childCount="1" leafCount="4"/></Hub><Hub type="episode">'
+                    '<Video ratingKey="9" type="episode"/></Hub></MediaContainer>')
+            if path == "/library/metadata/5":
+                return ET.fromstring('<MediaContainer><Directory ratingKey="5" type="show" '
+                                     'title="Show"/></MediaContainer>')
+            if path == "/library/metadata/5/allLeaves":
+                eps = "".join(f'<Video type="episode" title="E{i}" grandparentTitle="Show" '
+                              f'parentIndex="1" index="{i}"{" viewCount=\"1\"" if i == 1 else ""}>'
+                              f'<Media><Part file="/m/Show/S01E0{i}.mkv" size="100"/></Media></Video>'
+                              for i in range(1, 5))
+                return ET.fromstring(f"<MediaContainer>{eps}</MediaContainer>")
+            raise OSError("404")
+
+    def test_search_and_options(self):
+        cfg = pp.Config(None)
+        cfg.cache_dir = ""
+        pf = pp.Prefetcher(cfg)
+        res = pp.search_library(self.FakePlex(), "sho")
+        self.assertEqual([(r["key"], r["type"]) for r in res], [("5", "show")])
+        opts = pp.library_options(cfg, pf, self.FakePlex(), "5")
+        self.assertEqual([(c["value"], c["count"]) for c in opts["choices"]],
+                         [("next", 3), ("season:1", 4), ("all", 4)])
+        self.assertEqual(opts["choices"][0]["label"], "S1 E2, S1 E3, S1 E4")
+        with self.assertRaises(pp.SettingsError):
+            pp.precache_library(cfg, pf, self.FakePlex(), "5", "rm -rf")
+        with self.assertRaises(pp.SettingsError):
+            pp.library_options(cfg, pf, self.FakePlex(), "../5")
+        with mock.patch.object(pp, "queue_files", return_value="ok") as q:
+            pp.precache_library(cfg, pf, self.FakePlex(), "5", "next")
+        self.assertEqual(q.call_args[0][2], ["/m/Show/S01E02.mkv", "/m/Show/S01E03.mkv",
+                                             "/m/Show/S01E04.mkv"])
+        self.assertEqual(pf.meta["/m/Show/S01E02.mkv"]["ep"], "S1 E2")
+
+
+class GraphHoverTests(unittest.TestCase):
+    def test_values_for_hover(self):
+        now = 1_000_000
+        pts = [{"t": now - 60 * i, "cache": 2 * 1024 ** 3, "mbps": 10, "playing": 1}
+               for i in range(5)]
+        out = pp.render_history(pts, now=now)
+        self.assertIn("data-unit='GB'", out)
+        self.assertIn("2.0", re.search(r"data-v='([^']*)'", out).group(1))
 
 
 class VersionTests(unittest.TestCase):

@@ -3,6 +3,15 @@
 The version is shown on the status page (`/plexcache/`) and by
 `python3 /opt/plex-precache/plex_precache.py --version`.
 
+## 1.5.0 (23 Dec 2026)
+
+- **In the cache**: a new list on the Status tab of what's stored, grouped by show or film with sizes and when each was last used, with a filter, sorting and **Remove**. Removing restarts the mount for a few seconds, so it waits until nothing is playing.
+- **Caching now** shows time left and queue position, with **Cancel**, **Do first**, **Pause all** and **Cancel all waiting**.
+- **Pre-cache now** searches your Plex library: pick a film, the next 3 unwatched episodes, a season or a whole show, and see the size and whether it fits first. Typing a folder still works.
+- Posters and proper titles ("The Expanse S2 E3 · Static") in Streams, Caching now, Recently cached and In the cache.
+- Health folds into one line when every check passes. The mount details line moved to Settings, Cache.
+- Hover over, or tap, the 24-hour graphs to read the time and value.
+
 ## 1.4.3 (23 Dec 2026)
 
 - Updates now install published releases (version tags such as `v1.4.3`) instead of whatever is newest on `main`.
