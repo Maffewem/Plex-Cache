@@ -80,6 +80,10 @@ keys in `/root/.ssh` and the Swizzin user's `~/.ssh`. To give them yourself:
 `--sftp username@serverIP:/home/username/data --ssh-key /root/.ssh/hostname
 [--ssh-port 22]`.
 
+If the server isn't in root's or the Swizzin user's `known_hosts`, the switch
+stops and prints its key fingerprints. Compare them with the server's own, then
+run the command it shows with `--trust-host`.
+
 Nothing changes unless rclone can list the folder **and** sees the same
 folders SSHFS shows. Then it copies the key to `/etc/plex-precache/ssh_key`,
 writes its own rclone config there (yours is left alone), comments the SSHFS
@@ -145,7 +149,7 @@ The bottom of the status page has a **Settings** section:
   for the SFTP connection Plex-Cache set up; any other remote is
   shown but changed with `rclone config`.
 - **Pre-cache now**: queue a folder or file under the media folder, such as a
-  season you're about to watch (up to 500 files at a time).
+  season you're about to watch (up to 500 files at a time, and no more than the cache can hold).
 
 - **Recommended settings**: every field shows the value suggested for this
   server, and one button applies them all (see [Auto-tuning](#auto-tuning)).
@@ -185,7 +189,7 @@ prints the values without changing anything.
 ### Updating
 
 ```bash
-sudo plex-cache-update           # install the latest version, keeping all settings
+sudo plex-cache-update           # install the latest release, keeping all settings
 plex-cache-update --check        # just check
 ```
 
@@ -195,8 +199,12 @@ around 04:30. The updater keeps its own root-owned copy of this repo in
 `/opt/plex-precache/src` and re-runs the installer in update mode, which
 refreshes the program files but leaves config, cache size and mount settings
 alone. If an update changes the mount's own unit file, the change waits for the
-next mount restart so playback isn't interrupted. Only commits on this repo's
-`main` branch are ever installed.
+next mount restart so playback isn't interrupted. Only published releases
+(tags named like `v1.4.2`) are installed, never unreleased commits on `main`.
+
+To publish one after merging, [draft a release](https://github.com/Maffewem/Plex-Cache/releases/new)
+with a new tag `v` + `__version__` on `main`. The updater refuses a tag that
+doesn't match the version in the code.
 
 ### Cache size
 
