@@ -121,7 +121,20 @@ as **Good**, **Borderline** or **Struggling**, with a one-line reason:
   flags Plex reporting a stream as buffering, or a file the box can't see.
 - **Health:** whether Plex is reachable, free disk against the floor, whether
   the cache is full and evicting files, available RAM against the rclone
-  buffers, and recent link speed.
+  buffers, and recent link speed. When every check passes this folds into one
+  line.
+- **Caching now:** each download with time left, plus **Cancel**, **Do first**,
+  **Pause all** and **Cancel all waiting**. A cancelled download isn't queued
+  again for 6 hours (or, for something playing, until it stops playing).
+- **In the cache:** what's stored, grouped by show or film, biggest first, with
+  a filter and **Remove**. rclone can't drop one file from its cache while
+  running, so removing deletes the files and restarts the mount, and it waits
+  until nothing is playing to do that.
+- **Last 24 hours:** hover over, or tap, a graph to read the time and value.
+
+Titles and posters come from Plex (posters are passed through Plex-Cache, so
+the Plex token never reaches the browser). For files Plex hasn't mentioned yet,
+the title is worked out from the file name.
 
 "Good" means at least 2 minutes cached ahead and downloading 1.5x faster than
 playback (or the file is fully cached). The page has a "What's normal?" section
@@ -148,8 +161,10 @@ The bottom of the status page has a **Settings** section:
   save** only saves if that test passes, then restarts the mount. This works
   for the SFTP connection Plex-Cache set up; any other remote is
   shown but changed with `rclone config`.
-- **Pre-cache now**: queue a folder or file under the media folder, such as a
-  season you're about to watch (up to 500 files at a time, and no more than the cache can hold).
+- **Pre-cache now**: search your Plex library and pick a film, the next 3
+  unwatched episodes, a season or a whole show. Under **Or type a folder** you
+  can still queue a folder or file under the media folder (up to 500 files at a
+  time). Either way, no more is queued than the cache can hold.
 
 - **Recommended settings**: every field shows the value suggested for this
   server, and one button applies them all (see [Auto-tuning](#auto-tuning)).

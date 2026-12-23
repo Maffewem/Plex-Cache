@@ -30,6 +30,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,8 +40,8 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-__version__ = "1.4.3"
-__released__ = "2026-12-22"
+__version__ = "1.5.0"
+__released__ = "2026-12-23"
 
 log = logging.getLogger("plex-precache")
 
@@ -75,12 +76,19 @@ PRIO_PLAYING = 0
 PRIO_NEXT = 1
 PRIO_ON_DECK = 2
 PRIO_MANUAL = 3
+PRIO_FIRST = -1  # "Do first" on the status page
+KIND = {PRIO_PLAYING: "playing", PRIO_NEXT: "next episode", PRIO_ON_DECK: "continue watching",
+        PRIO_MANUAL: "you asked"}
+# A download cancelled on the status page isn't queued again for this long.
+DISMISS_S = 6 * 3600
+META_KEEP = 3000  # titles remembered across restarts
 
 MB = 1024 * 1024
 
 # Graph on the status page: a point a minute for 24 hours.
 HISTORY_STEP = 60
 HISTORY_POINTS = 24 * 60
+HOVER_BUCKETS = 288  # 5-minute steps for the graphs' hover readout
 
 
 def read_status_key(path: str) -> str:
@@ -154,13 +162,16 @@ class Plex:
         self.timeout = timeout
 
     def get(self, path: str) -> ET.Element:
+        return ET.fromstring(self.get_bytes(path))
+
+    def get_bytes(self, path: str, limit: int = 8 * MB) -> bytes:
         sep = "&" if "?" in path else "?"
         url = f"{self.url}{path}"
         if self.token:
             url += f"{sep}X-Plex-Token={urllib.parse.quote(self.token)}"
         req = urllib.request.Request(url, headers={"Accept": "application/xml"})
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return ET.fromstring(resp.read())
+            return resp.read(limit)
 
 
 def first_part(video: ET.Element) -> ET.Element | None:
@@ -245,6 +256,8 @@ def parse_sessions(root: ET.Element, lookup=None) -> tuple[list[dict], list[dict
             "view_offset": int(video.get("viewOffset") or 0),
             "duration": int(video.get("duration") or part.get("duration") or 0),
             "state": state,
+            "meta": meta_from_xml(video),
+            "player": (player.get("title") or player.get("product") or "") if player is not None else "",
             **_delivery(video),
         })
     return out, skipped
@@ -328,6 +341,69 @@ def byte_offset(view_offset_ms: int, duration_ms: int, size: int) -> int:
 
 
 # --------------------------------------------------------------------------
+# Titles and posters for the status page
+
+THUMB_RE = re.compile(r"^/library/metadata/\d+/(thumb|art)/\d+$")
+EP_RE = re.compile(r"[Ss](\d{1,2})[ ._-]*[Ee](\d{1,3})")
+SEASON_DIR_RE = re.compile(r"^(season|series|staffel|saison)\s*\d+$|^s\d{1,2}$|^specials$", re.I)
+YEAR_RE = re.compile(r"[(\[ ._-]((?:19|20)\d\d)(?:[)\] ._-]|$)")
+
+
+def meta_from_xml(el: ET.Element, parent: ET.Element | None = None) -> dict:
+    """What the status page shows for a Plex item: title, episode, subtitle, poster."""
+    g = el.get
+    pg = parent.get if parent is not None else (lambda _k, d=None: d)
+    kind = g("type") or ("track" if el.tag == "Track" else "")
+    thumb = ""
+    if kind == "episode":
+        title = g("grandparentTitle") or pg("grandparentTitle") or pg("title2") or g("title")
+        season, ep = g("parentIndex") or pg("parentIndex"), g("index")
+        out = {"title": title or "Untitled",
+               "ep": f"S{season} E{ep}" if season and ep else "",
+               "sub": g("title") or "", "group": title or "Untitled"}
+        thumb = g("grandparentThumb") or pg("grandparentThumb") or g("parentThumb") or g("thumb")
+    elif kind == "track":
+        out = {"title": g("title") or "Untitled", "ep": "",
+               "sub": " · ".join(x for x in (g("grandparentTitle"), g("parentTitle")) if x),
+               "group": g("parentTitle") or g("title") or "Untitled"}
+        thumb = g("parentThumb") or g("thumb")
+    else:
+        out = {"title": g("title") or "Untitled", "ep": "", "sub": g("year") or "",
+               "group": g("title") or "Untitled"}
+        thumb = g("thumb")
+    out["thumb"] = thumb if thumb and THUMB_RE.match(thumb) else ""
+    out["type"] = kind
+    return out
+
+
+def _clean(name: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[._]+", " ", name)).strip(" -")
+
+
+def meta_from_path(path: str) -> dict:
+    """Best guess from the file name when Plex hasn't told us about a file."""
+    parts = path.replace("\\", "/").split("/")
+    name = os.path.splitext(parts[-1])[0]
+    parent = parts[-2] if len(parts) > 1 else ""
+    m = EP_RE.search(name)
+    if m:
+        show = parts[-3] if SEASON_DIR_RE.match(parent) and len(parts) > 2 else (
+            _clean(name[:m.start()]) or parent)
+        after = name[m.end():]
+        sub = _clean(after.split(" - ", 1)[1]) if " - " in after else ""
+        return {"title": show or "Untitled", "ep": f"S{int(m.group(1))} E{int(m.group(2))}",
+                "sub": sub, "group": show, "thumb": "", "type": "episode"}
+    y = YEAR_RE.search(name)
+    title = _clean(name[:y.start()]) if y and y.start() > 0 else _clean(name)
+    return {"title": title or name, "ep": "", "sub": y.group(1) if y else "",
+            "group": title or name, "thumb": "", "type": ""}
+
+
+def label_for(path: str, meta: dict) -> dict:
+    return meta.get(path) or meta_from_path(path)
+
+
+# --------------------------------------------------------------------------
 # Prefetching
 
 
@@ -343,6 +419,8 @@ class Job:
         self.pos = start
         self.end = end  # None means read to EOF
         self.prio = prio
+        self.kind = KIND.get(prio, str(prio))
+        self.seq = 0  # order within the same priority
         self.start = start
         self.size = _size_or_zero(path)
         self.started_at: float | None = None
@@ -357,7 +435,8 @@ class Job:
                 self.pos = offset
 
 
-def read_through(job: Job, block: int, stop: threading.Event) -> int:
+def read_through(job: Job, block: int, stop: threading.Event,
+                 hold: threading.Event | None = None) -> int:
     """Read `job.path` from `job.pos` to `job.end` and discard the data.
 
     The point is the side effect: the mount stores what we read in its cache.
@@ -366,6 +445,9 @@ def read_through(job: Job, block: int, stop: threading.Event) -> int:
     total = 0
     with open(job.path, "rb", buffering=0) as f:
         while not stop.is_set() and not job.cancelled:
+            if hold is not None and hold.is_set():
+                stop.wait(1)  # paused on the status page
+                continue
             with job.lock:
                 pos = job.pos
                 end = job.end
@@ -419,11 +501,21 @@ class Prefetcher:
         self.last_poll_secs = 0.0
         self.last_seen: dict[str, float] = {}  # playing file -> last time Plex listed it
         self.blocked: dict[str, str] = {}  # mountpoint -> fstype we won't prefetch on
+        self.meta: dict[str, dict] = {}  # path -> title, episode and poster from Plex
+        self.dismissed: dict[str, float] = {}  # path -> when it was cancelled on the page
+        self.dismissed_playing: set[str] = set()
+        self.hold = threading.Event()  # set while downloads are paused from the page
+        self.removals: list[str] = []  # cached files to delete once nothing is playing
+        self.plex: "Plex | None" = None
 
     def submit(self, path: str, start: int = 0, end: int | None = None,
                prio: int = PRIO_PLAYING, owner: str | None = None) -> bool:
         """Queue a file; True if it's now queued or already being read."""
         with self.cv:
+            if prio == PRIO_MANUAL:
+                self.dismissed.pop(path, None)
+            elif time.time() - self.dismissed.get(path, 0) < DISMISS_S:
+                return False
             job = self.active.get(path)
             if job is not None:
                 self._promote(job, start, end, prio, owner)
@@ -455,7 +547,8 @@ class Prefetcher:
                 self._promote(self.active[path], start, end, prio, owner)
                 return True
             self.active[path] = job
-            heapq.heappush(self.queue, (prio, next(self.counter), job))
+            job.seq = next(self.counter)
+            heapq.heappush(self.queue, (prio, job.seq, job))
             self.cv.notify()
         log.info("queued %s from %d MB (prio %d)", path, start // MB, prio)
         return True
@@ -480,10 +573,63 @@ class Prefetcher:
             if owner:
                 job.owner = owner
         if prio < job.prio:
-            job.prio = prio
-            if job.started_at is None:  # still waiting: move it up the queue
-                heapq.heappush(self.queue, (prio, next(self.counter), job))
-                self.cv.notify()
+            if job.prio != PRIO_FIRST:
+                job.kind = KIND.get(prio, job.kind)
+            self._reprioritise(job, min(prio, job.prio))
+
+    def _reprioritise(self, job: Job, prio: int) -> None:
+        """Call with self.cv held."""
+        job.prio = prio
+        if job.started_at is None:  # still waiting: move it up the queue
+            job.seq = next(self.counter)
+            heapq.heappush(self.queue, (prio, job.seq, job))
+            self.cv.notify()
+
+    # Buttons on the status page.
+
+    def cancel(self, path: str) -> bool:
+        """Stop a download and don't queue it again for a while."""
+        with self.cv:
+            job = self.active.pop(path, None)
+            if job is None:
+                return False
+            job.cancelled = True
+            self.dismissed[path] = time.time()
+            if job.kind == "playing":  # until it stops playing, rather than for hours
+                self.dismissed_playing.add(path)
+        log.info("cancelled caching %s from the status page", path)
+        return True
+
+    def cancel_waiting(self) -> int:
+        with self.cv:
+            waiting = [p for p, j in self.active.items() if j.started_at is None]
+        return sum(self.cancel(p) for p in waiting)
+
+    def do_first(self, path: str) -> bool:
+        """Move a waiting download to the front of the queue."""
+        with self.cv:
+            job = self.active.get(path)
+            if job is None or job.started_at is not None:
+                return False
+            self._reprioritise(job, PRIO_FIRST)
+        return True
+
+    def remember(self, path: str, meta: dict) -> None:
+        """Keep Plex's title and poster for a file, for the status page."""
+        with self.cv:
+            self.meta.pop(path, None)
+            self.meta[path] = meta  # newest last, so the oldest are dropped first
+            while len(self.meta) > META_KEEP:
+                del self.meta[next(iter(self.meta))]
+
+    def set_paused(self, paused: bool) -> None:
+        if paused:
+            self.hold.set()
+        else:
+            self.hold.clear()
+        with self.cv:
+            self.cv.notify_all()
+        log.info("downloads %s from the status page", "paused" if paused else "resumed")
 
     def refresh_blocked(self) -> None:
         """Forget mounts that now cache (e.g. after the SSHFS switch) or changed type."""
@@ -545,7 +691,7 @@ class Prefetcher:
     def worker(self) -> None:
         while not self.stop.is_set():
             with self.cv:
-                while not self.queue and not self.stop.is_set():
+                while (not self.queue or self.hold.is_set()) and not self.stop.is_set():
                     if self.n_workers > self.cfg.workers:
                         self.n_workers -= 1
                         return
@@ -558,7 +704,7 @@ class Prefetcher:
             started = job.started_at = time.time()
             ok = False
             try:
-                n = read_through(job, self.cfg.read_block, self.stop)
+                n = read_through(job, self.cfg.read_block, self.stop, self.hold)
                 if job.cancelled:
                     continue  # finally still runs; not marked done, so it resumes if replayed
                 secs = max(time.time() - started, 0.001)
@@ -646,29 +792,45 @@ class Prefetcher:
         with self.cv:
             jobs = list(self.active.values())
         rows = []
-        for job in sorted(jobs, key=lambda j: (j.started_at is None, j.prio)):
+        jobs.sort(key=lambda j: (j.started_at is None, j.prio, j.seq))
+        running_rate = sum(j.rate for j in jobs if j.started_at and not j.limit)
+        per_worker = running_rate / max(1, sum(1 for j in jobs if j.started_at)) or None
+        place = 0
+        for job in jobs:
             with job.lock:
                 pos, end = job.pos, job.end
             last = min(end, job.size) if end is not None and job.size else (end or job.size)
             span = max(1, (last or 0) - job.start)
+            left = max(0, (last or 0) - pos)
+            rate = job.rate if job.started_at else per_worker
+            if job.started_at is None:
+                place += 1
             rows.append({
                 "path": job.path,
                 "pos": pos,
                 "rate": job.rate,
-                "kind": {PRIO_PLAYING: "playing", PRIO_NEXT: "next episode",
-                         PRIO_ON_DECK: "on deck", PRIO_MANUAL: "requested"}.get(
-                             job.prio, str(job.prio)),
+                "kind": job.kind,
                 "state": ("slowed, nobody watching" if job.limit else "reading")
                          if job.started_at else "queued",
                 "percent": round(100 * min(1.0, max(0, pos - job.start) / span)),
                 "mb_s": (round((pos - job.start) / MB / max(1, time.time() - job.started_at), 1)
                          if job.started_at else None),
+                "left_bytes": left,
+                "eta_s": left / rate if rate and left else None,
+                "place": place if job.started_at is None else 0,
+                "first": job.prio == PRIO_FIRST,
             })
+        totals = {"left": sum(r["left_bytes"] for r in rows), "rate": running_rate,
+                  "running": sum(1 for r in rows if r["state"] != "queued"),
+                  "waiting": place, "paused": self.hold.is_set()}
         polled, err = self.last_poll
         with self.cv:
             done = dict(self.done)
             tails = {p: o for p, (o, _t) in self.tails.items()}
-        return {"jobs": rows, "done": done, "tails": tails, "poll_secs": self.last_poll_secs, "warned": sorted(self.warned),
+        with self.cv:
+            meta = dict(self.meta)
+            removals = list(self.removals)
+        return {"jobs": rows, "queue": totals, "meta": meta, "removals": removals, "done": done, "tails": tails, "poll_secs": self.last_poll_secs, "warned": sorted(self.warned),
                 "skipped": list(self.skipped), "failed": dict(self.failed),
                 "blocked": dict(self.blocked), "recent": list(self.recent), "sessions": self.sessions,
                 "last_poll": polled, "poll_error": err, "history": list(self.history)}
@@ -687,7 +849,9 @@ class Prefetcher:
         with self.cv:
             state = {"version": 1, "done": dict(self.done), "heads": dict(self.heads),
                      "tails": {p: [o, t] for p, (o, t) in self.tails.items()},
-                     "recent": list(self.recent), "history": list(self.history)}
+                     "recent": list(self.recent), "history": list(self.history),
+                     "meta": dict(list(self.meta.items())[-META_KEEP:]),
+                     "removals": list(self.removals)}
         tmp = path + ".tmp"
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -724,6 +888,14 @@ class Prefetcher:
                     getattr(self, name).update(
                         {str(k): float(v) for k, v in saved.items()
                          if isinstance(v, (int, float))})
+            saved = state.get("meta")
+            if isinstance(saved, dict):
+                self.meta.update({str(k): v for k, v in saved.items() if isinstance(v, dict)
+                                  and all(isinstance(v.get(f), str) for f in
+                                          ("title", "ep", "sub", "group", "thumb"))})
+            saved = state.get("removals")
+            if isinstance(saved, list):
+                self.removals = [str(x) for x in saved if isinstance(x, str)]
             for name in ("recent", "history"):
                 saved = state.get(name)
                 if isinstance(saved, list):
@@ -769,10 +941,14 @@ def poll_once(plex: Plex, cfg: Config, pf: Prefetcher) -> None:
     paths = {cfg.local_path(s["file"]) for s in sessions}
     with pf.cv:
         pf.failed = {k: v for k, v in pf.failed.items() if k in paths}
+        for p in pf.dismissed_playing - paths:
+            pf.dismissed.pop(p, None)
+        pf.dismissed_playing &= paths
     for s in sessions:
         s["path"] = cfg.local_path(s["file"])
         s["size"] = s["size"] or _size_or_zero(s["path"])
         s["seen_at"] = time.time()
+        pf.remember(s["path"], s["meta"])
     pf.sessions = sessions
     pf.saw_playing([s["path"] for s in sessions])
     for s in sessions:
@@ -786,12 +962,19 @@ def poll_once(plex: Plex, cfg: Config, pf: Prefetcher) -> None:
             except (OSError, http.client.HTTPException, ET.ParseError) as e:
                 log.warning("could not list episodes for %s: %s", s["title"], e)
                 continue
+            by_file = {first_part(v).get("file"): v for v in leaves.findall("./Video")
+                       if first_part(v) is not None}
             for f in next_episode_files(leaves, s["rating_key"], cfg.next_episodes):
+                pf.remember(cfg.local_path(f), meta_from_xml(by_file[f], leaves))
                 pf.submit(cfg.local_path(f), end=cfg.next_episode_head or None,
                           prio=PRIO_NEXT, owner=path)
 
     if cfg.on_deck:
-        for f in on_deck_files(plex.get("/library/onDeck"), cfg.on_deck_limit):
+        deck = plex.get("/library/onDeck")
+        by_file = {first_part(v).get("file"): v for v in deck.findall("./Video")
+                   if first_part(v) is not None}
+        for f in on_deck_files(deck, cfg.on_deck_limit):
+            pf.remember(cfg.local_path(f), meta_from_xml(by_file[f], deck))
             pf.submit(cfg.local_path(f), end=cfg.on_deck_head or None, prio=PRIO_ON_DECK)
 
 
@@ -847,6 +1030,7 @@ def run_daemon(cfg: Config) -> None:
                     "unauthenticated local access")
     plex = Plex(cfg.plex_url, cfg.plex_token)
     pf = Prefetcher(cfg)
+    pf.plex = plex
     signal.signal(signal.SIGTERM, pf.shutdown)
     signal.signal(signal.SIGINT, pf.shutdown)
     pf.load_state()
@@ -862,6 +1046,8 @@ def run_daemon(cfg: Config) -> None:
             poll_once(plex, cfg, pf)
             pf.last_poll = (time.time(), None)
             pf.stop_abandoned()  # only after a good poll: if Plex is down, keep going
+            if pf.removals:
+                process_removals(cfg, pf)
             pf.last_poll_secs = time.time() - t0
             if pf.last_poll_secs > 10:
                 log.warning("checking Plex took %.0fs; the media mount is slow to respond",
@@ -988,6 +1174,10 @@ def _mbps(bytes_per_s: float) -> str:
     return f"{bytes_per_s * 8 / 1e6:.0f} Mbps"
 
 
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
 def _dur(secs: float) -> str:
     secs = max(0, int(secs))
     return f"{secs // 60} min" if secs >= 120 else f"{secs}s"
@@ -1006,6 +1196,10 @@ def stream_health(s: dict, d: dict, now: float | None = None) -> dict:
     job = next((j for j in d["jobs"] if j["path"] == path), None)
     out = {"title": s.get("title") or os.path.basename(path), "state": s.get("state"),
            "bitrate": bitrate, "file": os.path.basename(path), "ahead_s": None,
+           "path": path, "meta": s.get("meta") or dict(
+               meta_from_path(path), **({"title": s["title"]} if s.get("title") else {})),
+           "player": s.get("player") or "", "playhead_ms": playhead / bitrate * 1000
+           if bitrate else s.get("view_offset", 0), "duration": dur_ms,
            "plex": plex_rate_text(s, bitrate)}
 
     if job is None and path in d.get("done", {}):
@@ -1160,6 +1354,11 @@ def _gb(n: int | None) -> str:
     return "?" if n is None else f"{n / 1024 / MB:.1f} GB"
 
 
+def _sz(n: int) -> str:
+    """Like _gb, but small files in MB."""
+    return f"{n / MB:.0f} MB" if n < 1000 * MB else _gb(n)
+
+
 LEVEL_LABEL = {GOOD: "Good", INFO: "Info", WARN: "Borderline", BAD: "Struggling"}
 VERDICT = {
     GOOD: "All good: streams are playing from cache.",
@@ -1206,9 +1405,9 @@ def render_history(points: list[dict], now: float | None = None) -> str:
                 "few minutes.</p>")
     rows = []
     cache, top = _spark(points, "cache", t0, span, "g-cache")
-    rows.append(("Cache size", cache, _gb(top) + " max"))
+    rows.append(("Cache size", cache, _gb(top) + " max", "cache", "GB"))
     dl, top = _spark(points, "mbps", t0, span, "g-dl", area=True)
-    rows.append(("Pre-cache download speed", dl, f"{top:.0f} Mbps max"))
+    rows.append(("Pre-cache download speed", dl, f"{top:.0f} Mbps max", "mbps", "Mbps"))
     playing, top = _spark(points, "playing", t0, span, "g-play", area=True)
     waits = [p for p in points if p.get("waiting")]
     marks = "".join(
@@ -1216,15 +1415,182 @@ def render_history(points: list[dict], now: float | None = None) -> str:
         for p in waits)
     mins = len(waits) * HISTORY_STEP // 60
     rows.append(("Streams playing, red where one was buffering", marks + playing,
-                 f"buffering about {mins} min" if mins else "no buffering"))
+                 f"buffering about {mins} min" if mins else "no buffering", "playing", "streams"))
+
+    def values(key: str) -> str:
+        """One value per HOVER_BUCKETS slot across the day, for the hover readout."""
+        slots: list = [None] * HOVER_BUCKETS
+        top = max([p.get(key) or 0 for p in points] + [0])
+        for p in points:
+            v = p.get(key)
+            if isinstance(v, (int, float)):
+                i = min(HOVER_BUCKETS - 1, int((p["t"] - t0) / span * HOVER_BUCKETS))
+                slots[i] = v if slots[i] is None else max(slots[i], v)
+        conv = (lambda v: f"{v / 1024 ** 3:.1f}") if key == "cache" else (
+            lambda v: f"{v:.0f}")
+        return f"{top if key != 'cache' else top / 1024 ** 3:.3f}|" + ",".join(
+            "" if v is None else conv(v) for v in slots)
     body = "".join(
-        f"<div class=graph><div class=row><span>{e(label)}</span><span class=muted>{e(note)}</span></div>"
+        f"<div class=graph data-unit='{unit}' data-v='{values(key)}' data-end='{int(now)}'>"
+        f"<div class=row><span>{e(label)}</span><span class=muted>{e(note)}</span></div>"
         f"<svg viewBox='0 0 600 60' preserveAspectRatio=none role=img aria-label='{e(label)}'>{svg}</svg></div>"
-        for label, svg, note in rows)
+        for label, svg, note, key, unit in rows)
     return body + "<div class='row muted'><span>24 hours ago</span><span>now</span></div>"
 
 
-def render_status(d: dict, settings: str = "") -> str:
+def _clock(ms: float) -> str:
+    secs = max(0, int(ms / 1000))
+    h, rest = divmod(secs, 3600)
+    return f"{h}:{rest // 60:02d}:{rest % 60:02d}" if h else f"{rest // 60}:{rest % 60:02d}"
+
+
+def poster_html(meta: dict, small: bool = False) -> str:
+    """Plex's poster through Plex-Cache, or a coloured tile with initials."""
+    e = html.escape
+    cls = "poster sm" if small else "poster"
+    if meta.get("thumb"):
+        return (f"<img class='{cls}' src='poster?t={e(urllib.parse.quote(meta['thumb'], safe=''))}' "
+                "alt='' loading=lazy>")
+    title = meta.get("title") or "?"
+    hue = int(hashlib.md5(title.encode()).hexdigest()[:4], 16) % 360
+    letters = "".join(w[0] for w in re.findall(r"[A-Za-z0-9]+", title)[:2]).upper()
+    return (f"<span class='{cls} tile' style='--h:{hue}' aria-hidden=true>"
+            f"{e(letters)}</span>")
+
+
+def title_html(meta: dict) -> str:
+    e = html.escape
+    ep = f" <span class=ep>{e(meta['ep'])}</span>" if meta.get("ep") else ""
+    sub = f"<small>{e(meta['sub'])}</small>" if meta.get("sub") else ""
+    return f"<span class=ttl-t>{e(meta.get('title') or 'Untitled')}{ep}{sub}</span>"
+
+
+def _ago(t: float, now: float) -> str:
+    secs = now - t
+    if secs < 90:
+        return "now"
+    if secs < 3600:
+        return f"{int(secs // 60)} min ago"
+    if time.localtime(t).tm_yday == time.localtime(now).tm_yday and secs < 86400:
+        return "today " + time.strftime("%H:%M", time.localtime(t))
+    days = int(secs // 86400)
+    return "yesterday" if days <= 1 else f"{days} days ago"
+
+
+GROUP_COLOURS = ["var(--info)", "#c2603a", "#2b8a6e", "#8e5ea2"]
+
+
+def render_cache(d: dict, contents: dict | None, form: str) -> str:
+    """The "In the cache" section: what's stored, grouped by show or film."""
+    e = html.escape
+    if contents is None:
+        return ("<p class=muted>The cache folder isn't readable here, so its contents can't "
+                "be listed.</p>")
+    if not contents["files"]:
+        return "<p class=muted>The cache is empty.</p>"
+    now = time.time()
+    meta = d.get("meta", {})
+    playing = {s.get("path") for s in d.get("streams", [])}
+    downloading = {j["path"] for j in d.get("jobs", [])}
+    removing = set(d.get("removals", []))
+    groups: dict = {}
+    for f in contents["files"]:
+        lab = label_for(f["path"], meta)
+        g = groups.setdefault(lab.get("group") or lab["title"], {"files": [], "label": lab})
+        g["files"].append((f, lab))
+        if lab.get("thumb") and not g["label"].get("thumb"):
+            g["label"] = lab
+    for g in groups.values():
+        g["stored"] = sum(f["stored"] for f, _ in g["files"])
+        g["used"] = max(f["used"] for f, _ in g["files"])
+    order = sorted(groups.values(), key=lambda g: -g["stored"])
+    total = sum(g["stored"] for g in order)
+    cap = parse_size((d.get("cache") or {}).get("mount", {}).get("CACHE_MAX_SIZE")) or total
+    scale = max(cap, total) or 1
+    bar, legend = [], []
+    for i, g in enumerate(order[:4]):
+        bar.append(f"<i style='width:{100 * g['stored'] / scale:.2f}%;background:{GROUP_COLOURS[i]}'"
+                   f" title='{e(g['label']['title'])}'></i>")
+        legend.append(f"<span style='--c:{GROUP_COLOURS[i]}'>{e(g['label']['title'])} "
+                      f"{_sz(g['stored'])}</span>")
+    rest = order[4:]
+    if rest:
+        r = sum(g["stored"] for g in rest)
+        bar.append(f"<i style='width:{100 * r / scale:.2f}%;background:var(--muted)'></i>")
+        legend.append(f"<span style='--c:var(--muted)'>{len(rest)} other{'s' * (len(rest) != 1)} "
+                      f"{_sz(r)}</span>")
+    if cap > total:
+        legend.append(f"<span style='--c:var(--line)'>room for {_sz(cap - total)}</span>")
+
+    def remove_btn(paths: list[str], label: str, blocked: str) -> str:
+        if not form:
+            return ""
+        if blocked:
+            return f"<button class='ib x' disabled title='{e(blocked)}'>{label}</button>"
+        return (f"<form method=post action=cache/remove class=inline>{form}"
+                f"<input type=hidden name=paths value='{e(chr(10).join(paths))}'>"
+                f"<button class='ib x' title='Remove from the cache'>{label}</button></form>")
+
+    def why_not(paths: list[str]) -> str:
+        if playing & set(paths):
+            return "Playing now"
+        if all(p in removing for p in paths):
+            return "Already marked for removal"
+        return ""
+    items = []
+    for g in order:
+        lab, files = g["label"], g["files"]
+        paths = [f["path"] for f, _ in files]
+        tags = ""
+        if playing & set(paths):
+            tags += "<span class='tag play'>playing</span>"
+        elif downloading & set(paths):
+            tags += "<span class=tag>downloading</span>"
+        if removing & set(paths):
+            tags += "<span class='tag warn'>removed when nothing plays</span>"
+        if len(files) > 1 or lab.get("ep"):
+            seasons = sorted({x.get("ep", "").split(" ")[0] for _, x in files if x.get("ep")})
+            what = (f"{', '.join(seasons)} · " if seasons and len(seasons) <= 3 else "") + \
+                   f"{len(files)} file{'s' * (len(files) != 1)}"
+        else:
+            f0 = files[0][0]
+            what = lab.get("sub") or ""
+            if f0["size"] and f0["stored"] < f0["size"] * 0.97:
+                what = (what + " · " if what else "") + f"{100 * f0['stored'] // f0['size']}% cached"
+        rows = ""
+        if len(files) > 1:
+            for f, x in sorted(files, key=lambda fx: fx[1].get("ep", "") + fx[0]["path"]):
+                name = " · ".join(v for v in (x.get("ep"), x.get("sub")) if v) or os.path.basename(f["path"])
+                full = f["size"] and f["stored"] >= f["size"] * 0.97
+                rows += (f"<tr><td>{e(name)}{' <span class=tag>full</span>' if full else ''}"
+                         f"{' <span class=\'tag play\'>playing</span>' if f['path'] in playing else ''}</td>"
+                         f"<td>{_sz(f['stored'])}</td><td>{_ago(f['used'], now)}</td>"
+                         f"<td class=actions>{remove_btn([f['path']], 'Remove', why_not([f['path']]))}</td></tr>")
+            rows = f"<div class=scroll><table class=sub>{rows}</table></div>"
+        head = (f"<div class=crow>{poster_html(lab, True)}<span class=grow>"
+                f"<b>{e(lab['title'])}</b>{tags}<small>{e(what)}</small></span>"
+                f"<span class=num>{_sz(g['stored'])}</span><span class=when>{_ago(g['used'], now)}</span>"
+                f"<span class=actions>{remove_btn(paths, 'Remove' if len(files) == 1 else 'Remove all', why_not(paths))}</span></div>")
+        attrs = (f"class=cgroup data-title='{e(lab['title'].lower())}' data-size={g['stored']} "
+                 f"data-used={int(g['used'])}")
+        if rows:
+            items.append(f"<details {attrs} id='g-{hashlib.md5(lab['title'].encode()).hexdigest()[:8]}'>"
+                         f"<summary>{head}</summary>{rows}</details>")
+        else:
+            items.append(f"<div {attrs}>{head}</div>")
+    return (f"<div class=stack>{''.join(bar)}</div><div class=legend>{''.join(legend)}</div>"
+            "<div class=toolbar><input id=cfilter type=search placeholder='Filter titles' "
+            "aria-label='Filter titles'><span class=seg role=group aria-label='Sort'>"
+            "<button type=button data-sort=size class=on>Biggest</button>"
+            "<button type=button data-sort=used>Recent</button>"
+            "<button type=button data-sort=title>A–Z</button></span>"
+            "<span class=muted style='margin-left:auto'>Removing restarts the mount for a few "
+            "seconds, so it waits until nothing is playing.</span></div>"
+            f"<div id=clist>{''.join(items)}</div>")
+
+
+def render_status(d: dict, settings: str = "", token: str = "",
+                  contents: dict | None = None) -> str:
     e = html.escape
     c = d["cache"]
     m = c["mount"]
@@ -1239,36 +1605,94 @@ def render_status(d: dict, settings: str = "") -> str:
         return (f"<div class=bar title='cached ahead of playback'>"
                 f"<i style='width:{pct:.0f}%'></i></div>")
 
-    streams = "".join(
-        f"<div class='card {s['level']}'><div class=row><b>{e(s['title'])}</b>"
-        f"{badge(s['level'])}</div><div class=muted>{e(s['file'])} · "
-        f"{e(s['state'] or 'unknown')}"
-        f"{' · ' + _mbps(s['bitrate']) + ' video' if s['bitrate'] else ''}</div>"
-        f"{bar(s['ahead_s'])}<p>{e(s['detail'])}</p>"
-        f"{'<p class=muted>' + e(s['plex']) + '</p>' if s.get('plex') else ''}</div>"
-        for s in d["streams"])
+    form = f"<input type=hidden name=token value='{e(token)}'>" if token else ""
+
+    def stream_card(s: dict) -> str:
+        meta = s["meta"]
+        where = [s["player"], s["state"] or "unknown"]
+        if s.get("duration"):
+            where.append(f"{_clock(s['playhead_ms'])} of {_clock(s['duration'])}")
+        if s["bitrate"]:
+            where.append(_mbps(s["bitrate"]) + " video")
+        return (f"<div class='card {s['level']}'><div class=scard>{poster_html(meta)}<div class=grow>"
+                f"<div class=row><span class=stitle>{title_html(meta)}</span>{badge(s['level'])}</div>"
+                f"<div class=muted>{e(' · '.join(x for x in where if x))}</div>"
+                f"{bar(s['ahead_s'])}<p>{e(s['detail'])}</p>"
+                f"{'<p class=muted>' + e(s['plex']) + '</p>' if s.get('plex') else ''}</div></div></div>")
+    streams = "".join(stream_card(s) for s in d["streams"])
     streams += "".join(
-        f"<div class='card {s['level']}'><div class=row><b>{e(s['title'])}</b>"
+        f"<div class='card {s['level']}'><div class=scard>"
+        f"{poster_html({'title': s['title']})}<div class=grow><div class=row><b>{e(s['title'])}</b>"
         f"<span class='badge {s['level']}'>Not pre-cached</span></div><div class=muted>"
-        f"{e(' · '.join(x for x in (s['state'] or 'unknown', s['player']) if x))}</div>"
-        f"<p>{e(s['reason'])}</p></div>" for s in d.get("skipped", []))
+        f"{e(' · '.join(x for x in (s['player'], s['state'] or 'unknown') if x))}</div>"
+        f"<p>{e(s['reason'])}</p></div></div></div>" for s in d.get("skipped", []))
     streams = streams or "<p class=muted>Nothing playing in Plex.</p>"
     checks = "".join(
         f"<tr><td class=k>{e(x['title'])}</td><td>{badge(x['level'])}</td><td>{e(x['detail'])}</td></tr>"
         for x in d["checks"])
-    rows = "".join(
-        f"<tr><td>{e(os.path.basename(j['path']))}</td><td>{e(j['kind'])}</td>"
-        f"<td>{e(j['state'])}</td><td><progress max=100 value={j['percent']}></progress> "
-        f"{j['percent']}%</td><td>{_mbps(j['rate']) if j['rate'] else ''}</td></tr>"
-        for j in d["jobs"]) or "<tr><td colspan=5 class=muted>Nothing being cached right now</td></tr>"
-    recent = "".join(
-        f"<tr><td>{e(os.path.basename(r['path']))}</td>"
-        f"<td>{'stopped (not watched)' if r.get('stopped') else str(r['mb']) + ' MB'}</td>"
-        f"<td>{_mbps(r['mb'] * MB / r['secs']) if r['secs'] else ''}</td>"
-        f"<td>{time.strftime('%H:%M', time.localtime(r['at']))}</td></tr>"
-        for r in d["recent"]) or "<tr><td colspan=4 class=muted>None yet</td></tr>"
+    checks = f"<div class=scroll><table>{checks}</table></div>"
+    if d["checks"] and all(x["level"] in (GOOD, INFO) for x in d["checks"]):
+        names = ", ".join(x["title"].lower() for x in d["checks"])
+        checks = (f"<details class=healthline id=d-health><summary><span class='badge good'>All good"
+                  f"</span><span class=grow>All {len(d['checks'])} checks pass: {e(names)}</span>"
+                  f"<span class=chev>Details</span></summary>{checks}</details>")
+    meta = d.get("meta", {})
+    q = d.get("queue") or {}
+
+    def job_row(j: dict) -> str:
+        lab = label_for(j["path"], meta)
+        p = f"<input type=hidden name=path value='{e(j['path'])}'>"
+        acts = ""
+        if form:
+            if j["state"] == "queued" and not j.get("first"):
+                acts += (f"<form method=post action=job/first class=inline>{form}{p}<button class=ib "
+                         "title='Download this before the others'>↑ Do first</button></form> ")
+            acts += (f"<form method=post action=job/cancel class=inline>{form}{p}<button class='ib x' "
+                     f"title='Cancel' aria-label='Cancel {e(lab['title'])}'>✕</button></form>")
+        if j["state"] == "queued":
+            place = j.get("place") or 0
+            progress = f"<span class=muted>waiting · {_ordinal(place)}</span>" if place else "waiting"
+            left = f"<span class=muted>~{_dur(j['eta_s'])}</span>" if j.get("eta_s") else ""
+        else:
+            progress = (f"<progress max=100 value={j['percent']}></progress> {j['percent']}%"
+                        + (f"<br><span class=muted>{e(j['state'])}</span>" if j['state'] != "reading" else ""))
+            left = ((_dur(j["eta_s"]) if j.get("eta_s") else "")
+                    + (f"<br><span class=muted>{_mbps(j['rate'])}</span>" if j["rate"] else ""))
+        return (f"<tr><td><div class=ttl>{poster_html(lab, True)}{title_html(lab)}</div></td>"
+                f"<td>{e(j['kind'])}{' · first' if j.get('first') else ''}</td><td>{progress}</td>"
+                f"<td>{left}</td><td class=actions>{acts}</td></tr>")
+    rows = "".join(job_row(j) for j in d["jobs"]) or (
+        "<tr><td colspan=5 class=muted>Nothing being cached right now</td></tr>")
+    summary = []
+    if q.get("running"):
+        summary.append(f"{q['running']} downloading")
+    if q.get("waiting"):
+        summary.append(f"{q['waiting']} waiting")
+    if q.get("rate") and q.get("left"):
+        summary.append(f"about {_dur(q['left'] / q['rate'])} for all")
+    if q.get("paused"):
+        summary = ["Paused"] + summary
+    tools = ""
+    if form and (d["jobs"] or q.get("paused")):
+        tools = (f"<form method=post action=jobs/pause class=inline>{form}"
+                 f"<input type=hidden name=paused value={'0' if q.get('paused') else '1'}>"
+                 f"<button class=ib>{'Resume' if q.get('paused') else 'Pause all'}</button></form>")
+        if q.get("waiting"):
+            tools += (f" <form method=post action=jobs/cancel-waiting class=inline>{form}"
+                      "<button class='ib x'>Cancel all waiting</button></form>")
+    jobs_bar = (f"<div class=toolbar><span class=muted>{e(' · '.join(summary))}</span>"
+                f"<span style='margin-left:auto'>{tools}</span></div>") if summary or tools else ""
+
+    def recent_row(r: dict) -> str:
+        lab = label_for(r["path"], meta)
+        return (f"<tr><td><div class=ttl>{poster_html(lab, True)}{title_html(lab)}</div></td>"
+                f"<td>{'<span class=muted>stopped (not watched)</span>' if r.get('stopped') else _sz(r['mb'] * MB)}</td>"
+                f"<td>{_mbps(r['mb'] * MB / r['secs']) if r['secs'] else ''}</td>"
+                f"<td>{time.strftime('%H:%M', time.localtime(r['at']))}</td></tr>")
+    recent = "".join(recent_row(r) for r in d["recent"]) or (
+        "<tr><td colspan=4 class=muted>None yet</td></tr>")
+    in_cache = render_cache(d, contents, form)
     disk = c["disk"] or {}
-    limits = " · ".join(f"{k.replace('_', ' ').lower()}: {e(v)}" for k, v in m.items() if v)
     overall = d["overall"]
     verdict = VERDICT[overall]
     if not d["streams"] and not d.get("skipped") and overall in (GOOD, INFO):
@@ -1319,7 +1743,7 @@ border:1px solid var(--line);border-radius:6px;padding:1px 6px;vertical-align:mi
 50%{{box-shadow:0 0 0 5px rgba(63,184,113,0)}}}}
 @media (prefers-reduced-motion:reduce){{.live.on .dot{{animation:none}}}}
 .scroll{{overflow-x:auto}}td.k{{white-space:nowrap}}
-td.k+td{{width:1%}}progress{{width:90px}}html,body{{overflow-x:hidden}}{SETTINGS_CSS}</style></head><body data-build='{e(installed_version())}'>
+td.k+td{{width:1%}}progress{{width:90px}}html,body{{overflow-x:hidden}}{SETTINGS_CSS}{UI_CSS}</style></head><body data-build='{e(installed_version())}'>
 <div class=row><h1>Plex-Cache <span class=ver>v{__version__}</span></h1>
 <button id=theme type=button title="Switch light or dark mode">Auto</button><button id=toggle class='live on' type=button aria-pressed=false
 title="Pause or resume live updates"><span class=dot></span><b id=livetext>Live</b>
@@ -1333,15 +1757,15 @@ title="Pause or resume live updates"><span class=dot></span><b id=livetext>Live<
 <div><b>{_gb(disk.get('free'))}</b><span class=muted>free on cache disk</span></div>
 <div><b>{_gb(d.get('mem_available'))}</b><span class=muted>RAM available</span></div>
 <div><b>{len(d['sessions']) + len(d.get('skipped', []))}</b><span class=muted>playing in Plex</span></div></div>
+<h2>Health</h2>{checks}
 <h2>Streams</h2>{streams}
 <h2>Last 24 hours</h2>{render_history(d.get("history") or [])}
-<h2>Health</h2><div class=scroll><table>{checks}</table></div>
-<h2>Caching now</h2><div class=scroll><table><tr><th>File</th><th>Why</th><th>State</th><th>Progress</th>
-<th>Speed</th></tr>{rows}</table></div>
-<h2>Recently cached</h2><div class=scroll><table><tr><th>File</th><th>Read</th><th>Speed</th>
+<h2 id=status-jobs>Caching now</h2>{jobs_bar}<div class=scroll><table class=t2><tr><th>Title</th><th>Why</th>
+<th>Progress</th><th>Left</th><th></th></tr>{rows}</table></div>
+<h2>Recently cached</h2><div class=scroll><table class=t2><tr><th>Title</th><th>Read</th><th>Speed</th>
 <th>At</th></tr>{recent}</table></div>
-<p class=muted>{limits or 'Mount settings not readable'}</p>
 </div>
+<h2 id=status-cache>In the cache</h2>{in_cache}
 <details><summary>What's normal?</summary>
 <p><b>Good</b>: the cache is at least {AHEAD_GOOD_S // 60} minutes ahead of playback and
 the link downloads at least {SPEED_GOOD_RATIO}x faster than the video plays, or the file is
@@ -1414,8 +1838,13 @@ with --warm before watching, lower the quality in Plex, or give the cache more d
       if (!r.ok) throw new Error(r.status); return r.text();
     }}).then(function (t) {{
       var doc = new DOMParser().parseFromString(t, "text/html");
-      var next = doc.getElementById("main");
-      if (next) document.getElementById("main").innerHTML = next.innerHTML;
+      var next = doc.getElementById("main"), main = document.getElementById("main");
+      if (next) {{
+        // Keep open whatever was opened (Health details, for one).
+        var opened = [].map.call(main.querySelectorAll("details[open][id]"), function (x) {{ return x.id; }});
+        main.innerHTML = next.innerHTML;
+        opened.forEach(function (id) {{ var x = document.getElementById(id); if (x) x.open = true; }});
+      }}
       last = Date.now(); failed = false; label();
     }}).catch(function () {{ failed = true; label(); }});
   }}
@@ -1437,7 +1866,7 @@ with --warm before watching, lower the quality in Plex, or give the cache more d
   var hash = location.hash.slice(1), tab = "status";
   try {{ tab = localStorage.getItem("plexcache-tab") || "status"; }} catch (e) {{}}
   if (hash === "settings" || hash.indexOf("s-") === 0) tab = "settings";
-  if (hash === "status") tab = "status";
+  if (hash === "status" || hash.indexOf("status-") === 0) tab = "status";
   showTab(tab);
   var heading = settingsTab && settingsTab.querySelector("h2");
   if (heading && tabs.length) heading.hidden = true;  // the tab already says it
@@ -1466,7 +1895,7 @@ with --warm before watching, lower the quality in Plex, or give the cache more d
   }});
 
   // Saving a setting reloads the page; come back to the same spot.
-  document.querySelectorAll("#settings form").forEach(function (f) {{
+  document.querySelectorAll("form[method=post]").forEach(function (f) {{
     f.addEventListener("submit", function () {{
       try {{ sessionStorage.setItem("plexcache-scroll", String(window.scrollY)); }} catch (e) {{}}
     }});
@@ -1482,6 +1911,8 @@ with --warm before watching, lower the quality in Plex, or give the cache more d
     }}
   }}
   var toast = document.getElementById("toast");
+  if (toast) document.body.appendChild(toast);  // seen from either tab
+{UI_JS}
   if (toast && toast.classList.contains("good")) setTimeout(function () {{
     toast.style.opacity = "0"; setTimeout(function () {{ toast.remove(); }}, 500);
   }}, 6000);
@@ -2254,6 +2685,155 @@ def warm_path(cfg: Config, pf: "Prefetcher", rel: str) -> str:
     files = [target] if os.path.isfile(target) else list(itertools.islice(
         (os.path.join(d, n) for d, _s, ns in os.walk(target) for n in sorted(ns)), 500))
     # More than the cache holds would only push out what was just downloaded.
+    return queue_files(cfg, pf, files, rel or "/")
+
+
+def vfs_root(cfg: Config) -> tuple[str, str] | None:
+    """(rclone's cache folder for the media, its vfsMeta twin), if there is one."""
+    env = read_env_file(cfg.mount_env) if cfg.mount_env else {}
+    name, _, root = (env.get("REMOTE") or "").partition(":")
+    cache = env.get("CACHE_DIR") or cfg.cache_dir
+    if not name or not cache:
+        return None
+    base = os.path.join(cache, "vfs", name)
+    for sub in (root.strip("/"), ""):
+        cand = os.path.normpath(os.path.join(base, sub))
+        if os.path.isdir(cand):
+            meta = os.path.join(cache, "vfsMeta", os.path.relpath(cand, os.path.join(cache, "vfs")))
+            return cand, meta
+    return None
+
+
+_contents_cache: dict = {}
+
+
+def cache_contents(cfg: Config, max_age: float = 30) -> dict | None:
+    """Files in rclone's cache with what's actually stored of each, newest use first."""
+    found = vfs_root(cfg)
+    mountpoint = read_env_file(cfg.mount_env).get("MOUNTPOINT") if cfg.mount_env else None
+    if not found or not mountpoint:
+        return None
+    root, meta_root = found
+    hit = _contents_cache.get(root)
+    if hit and time.time() - hit["at"] < max_age:
+        return hit
+    files = []
+    for dirpath, _dirs, names in os.walk(root):
+        for name in names:
+            data = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(data)
+            except OSError:
+                continue
+            stored = st.st_blocks * 512
+            if not stored or not stat.S_ISREG(st.st_mode):
+                continue
+            rel = os.path.relpath(data, root)
+            meta = os.path.join(meta_root, rel)
+            used = st.st_mtime
+            try:
+                used = max(used, os.stat(meta).st_mtime)
+            except OSError:
+                meta = ""
+            files.append({"path": os.path.join(mountpoint, rel), "data": data, "meta": meta,
+                          "stored": min(stored, st.st_size) if st.st_size else stored,
+                          "size": st.st_size, "used": used})
+    files.sort(key=lambda f: -f["used"])
+    out = {"at": time.time(), "root": root, "files": files}
+    _contents_cache.clear()
+    _contents_cache[root] = out
+    return out
+
+
+def can_restart_mount() -> bool:
+    """Whether the sudo rule for restarting the mount is in place, without using it."""
+    try:
+        return subprocess.run(["sudo", "-n", "-l", "systemctl", "restart", "plex-cache-mount"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def queue_removal(cfg: Config, pf: "Prefetcher", paths: list[str]) -> str:
+    """Mark cached files for removal; they go as soon as nothing is playing."""
+    contents = cache_contents(cfg, max_age=0) or {"files": []}
+    known = {f["path"] for f in contents["files"]}
+    paths = [p for p in dict.fromkeys(paths) if p in known]
+    if not paths:
+        raise SettingsError("Those files aren't in the cache any more.")
+    if not can_restart_mount():
+        raise SettingsError("Removing needs the mount to restart, and this server doesn't allow "
+                            "that from the page. Re-run install.sh to add the permission.")
+    for p in paths:
+        pf.cancel(p)
+    with pf.cv:
+        for p in paths:  # watching it again later should cache it again
+            pf.dismissed.pop(p, None)
+        pf.removals = list(dict.fromkeys(pf.removals + paths))
+    done = process_removals(cfg, pf)
+    what = f"{len(paths)} file(s)"
+    if done:
+        return done
+    return (f"{what} will be removed when nothing is playing. Removing restarts the mount for "
+            "a few seconds, so it waits so as not to interrupt anyone.")
+
+
+def process_removals(cfg: Config, pf: "Prefetcher") -> str | None:
+    """Delete files marked for removal, then restart the mount so rclone forgets them.
+
+    rclone has no way to drop one file from its cache while running: it keeps a
+    note of what's cached in memory, and would read a deleted file back as
+    zeros. Restarting makes it re-read the cache folder. So this only runs while
+    nothing is playing.
+    """
+    with pf.cv:
+        todo = list(pf.removals)
+    if not todo or pf.sessions or pf.skipped:
+        return None
+    contents = cache_contents(cfg, max_age=0) or {"files": []}
+    by_path = {f["path"]: f for f in contents["files"]}
+    was_paused = pf.hold.is_set()
+    pf.hold.set()
+    freed, n = 0, 0
+    try:
+        for p in todo:
+            f = by_path.get(p)
+            if not f:
+                continue
+            for name in (f["data"], f["meta"]):
+                try:
+                    if name:
+                        os.remove(name)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    log.warning("could not remove %s from the cache: %s", name, e)
+            freed += f["stored"]
+            n += 1
+            with pf.cv:
+                pf.done.pop(p, None)
+                pf.heads.pop(p, None)
+                pf.tails.pop(p, None)
+        restarted = systemctl_restart("plex-cache-mount")
+    finally:
+        if not was_paused:
+            pf.hold.clear()
+        with pf.cv:
+            pf.removals = [p for p in pf.removals if p not in todo]
+            pf.cv.notify_all()
+        _contents_cache.clear()
+        _usage_cache.clear()
+    log.info("removed %d file(s), %s, from the cache%s", n, _gb(freed),
+             "" if restarted else "; the mount didn't restart")
+    if not restarted:
+        return (f"Removed {n} file(s) ({_gb(freed)}), but the mount didn't restart. Restart it "
+                "now (Settings, Cache) so rclone forgets them.")
+    return f"Removed {n} file(s) from the cache, freeing {_gb(freed)}."
+
+
+def queue_files(cfg: Config, pf: "Prefetcher", files: list[str], what: str) -> str:
+    """Queue files for pre-caching, stopping before the cache would overflow."""
     cap = parse_size(read_env_file(cfg.mount_env).get("CACHE_MAX_SIZE"))
     queued = 0
     for i, f in enumerate(files):
@@ -2265,12 +2845,158 @@ def warm_path(cfg: Config, pf: "Prefetcher", rel: str) -> str:
             if not queued:
                 raise SettingsError(f"There isn't room in the cache for {os.path.basename(f)}, so "
                                     "nothing was queued.")
-            return (f"Queued {queued} file(s) from {rel or '/'} for pre-caching. The other {left} "
+            return (f"Queued {queued} file(s) from {what} for pre-caching. The other {left} "
                     "won't fit in the cache alongside them.")
         queued += pf.submit(f, prio=PRIO_MANUAL)
     if not queued:
         return "Nothing to queue: those files are already cached, or can't be."
-    return f"Queued {queued} file(s) from {rel or '/'} for pre-caching."
+    return f"Queued {queued} file(s) from {what} for pre-caching."
+
+
+def _hm(ms: str | None) -> str:
+    mins = int(_num(ms) / 60000)
+    return f"{mins // 60}h {mins % 60}m" if mins >= 60 else f"{mins}m" if mins else ""
+
+
+def search_library(plex: Plex, query: str) -> list[dict]:
+    """Films and shows in Plex matching `query`, for "Pre-cache now"."""
+    query = query.strip()[:100]
+    if len(query) < 2:
+        return []
+    root = plex.get("/hubs/search?" + urllib.parse.urlencode({"query": query, "limit": 8}))
+    out = []
+    for hub in root.findall("./Hub"):
+        if hub.get("type") not in ("movie", "show"):
+            continue
+        for el in hub:
+            key = el.get("ratingKey") or ""
+            if not key.isdigit():
+                continue
+            if el.get("type") == "show":
+                seasons = int(_num(el.get("childCount")))
+                info = " · ".join(x for x in (
+                    "TV", el.get("year"), f"{seasons} season{'s' * (seasons != 1)}" if seasons else "",
+                    f"{el.get('leafCount')} episodes" if el.get("leafCount") else "") if x)
+            else:
+                info = " · ".join(x for x in ("Film", el.get("year"), _hm(el.get("duration"))) if x)
+            thumb = el.get("thumb") or ""
+            out.append({"key": key, "type": el.get("type"), "title": el.get("title") or "Untitled",
+                        "info": info, "thumb": thumb if THUMB_RE.match(thumb) else ""})
+    return out[:10]
+
+
+def _library_files(cfg: Config, plex: Plex, key: str) -> tuple[str, list[tuple[ET.Element, ET.Element, int]]]:
+    """(title, [(item, its container, size)]) for a film or every episode of a show."""
+    if not key.isdigit():
+        raise SettingsError("That isn't a Plex library item.")
+    root = plex.get(f"/library/metadata/{key}")
+    item = root.find("./*[@ratingKey]")
+    if item is None:
+        raise SettingsError("Plex didn't find that item.")
+    if item.get("type") == "show":
+        root = plex.get(f"/library/metadata/{key}/allLeaves")
+        items = root.findall("./Video")
+    elif item.get("type") in ("movie", "episode"):
+        items = [item]
+    else:
+        raise SettingsError("Only films and TV shows can be pre-cached from search.")
+    out = []
+    for v in items:
+        part = played_part(v)
+        if part is not None and part.get("file"):
+            out.append((v, root, int(_num(part.get("size")))))
+    return item.get("title") or "Untitled", out
+
+
+def cache_room(cfg: Config, pf: "Prefetcher") -> int | None:
+    """Roughly how much more the cache can take, allowing for queued downloads."""
+    free = None
+    if cfg.cache_dir and os.path.isdir(cfg.cache_dir):
+        free = shutil.disk_usage(cfg.cache_dir).free - cfg.min_free
+    cap = parse_size(read_env_file(cfg.mount_env).get("CACHE_MAX_SIZE")) if cfg.mount_env else None
+    if cap:
+        used = dir_usage(cfg.cache_dir) or 0 if cfg.cache_dir else 0
+        free = min(free, cap - used) if free is not None else cap - used
+    return None if free is None else max(0, free - pf.pending_bytes())
+
+
+def _pick(items: list, choice: str) -> list:
+    if choice == "next":
+        unwatched = [x for x in items if not _num(x[0].get("viewCount"))]
+        return unwatched[:3]
+    if choice.startswith("season:"):
+        return [x for x in items if x[0].get("parentIndex") == choice.split(":", 1)[1]]
+    return items
+
+
+def library_options(cfg: Config, pf: "Prefetcher", plex: Plex, key: str) -> dict:
+    """What can be pre-cached for one search result, with sizes."""
+    title, items = _library_files(cfg, plex, key)
+    with pf.cv:
+        done = set(pf.done)
+
+    def summary(picked: list) -> dict:
+        eps = [f"S{x[0].get('parentIndex')} E{x[0].get('index')}" for x in picked
+               if x[0].get("type") == "episode"]
+        return {"count": len(picked), "size": _gb(sum(x[2] for x in picked)),
+                "bytes": sum(x[2] for x in picked), "label": ", ".join(eps[:4])
+                + (f" and {len(eps) - 4} more" if len(eps) > 4 else "")}
+    choices = []
+    if len(items) > 1 or (items and items[0][0].get("type") == "episode"):
+        nxt = _pick(items, "next")
+        if nxt:
+            choices.append({"value": "next", "name": f"Next {len(nxt)} unwatched", **summary(nxt)})
+        seasons = sorted({x[0].get("parentIndex") for x in items if x[0].get("parentIndex")},
+                         key=lambda n: int(_num(n)))
+        for n in seasons:
+            choices.append({"value": f"season:{n}", "name": "Specials" if n == "0" else f"Season {n}",
+                            **summary(_pick(items, f"season:{n}"))})
+        choices.append({"value": "all", "name": "Whole show", **summary(items)})
+    else:
+        choices.append({"value": "all", "name": "Whole film", **summary(items)})
+    cached = sum(1 for x in items if cfg.local_path(played_part(x[0]).get("file")) in done)
+    room = cache_room(cfg, pf)
+    return {"title": title, "choices": choices, "cached": cached,
+            "room": _gb(room) if room is not None else None, "room_bytes": room}
+
+
+def precache_library(cfg: Config, pf: "Prefetcher", plex: Plex, key: str, choice: str) -> str:
+    if not (choice in ("next", "all") or re.fullmatch(r"season:\d{1,4}", choice)):
+        raise SettingsError("Pick what to pre-cache.")
+    title, items = _library_files(cfg, plex, key)
+    picked = _pick(items, choice)
+    if not picked:
+        raise SettingsError(f"Nothing to pre-cache for {title}.")
+    files = []
+    for v, root, _size in picked:
+        path = cfg.local_path(played_part(v).get("file"))
+        pf.remember(path, meta_from_xml(v, root))
+        files.append(path)
+    return queue_files(cfg, pf, files, title)
+
+
+_posters: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
+_posters_lock = threading.Lock()
+
+
+def poster(plex: Plex, thumb: str) -> bytes | None:
+    """A small poster from Plex, passed through so the Plex token stays on the server."""
+    if not THUMB_RE.match(thumb or ""):
+        return None
+    with _posters_lock:
+        if thumb in _posters:
+            _posters.move_to_end(thumb)
+            return _posters[thumb]
+    q = urllib.parse.urlencode({"width": 120, "height": 180, "minSize": 1, "upscale": 1,
+                                "url": thumb})
+    data = plex.get_bytes("/photo/:/transcode?" + q, limit=512 * 1024)
+    if not data.startswith((b"\xff\xd8", b"\x89PNG")):
+        return None
+    with _posters_lock:
+        _posters[thumb] = data
+        while len(_posters) > 300:
+            _posters.popitem(last=False)
+    return data
 
 
 def render_settings(cfg: Config, token: str, msg: str | None, ok: bool,
@@ -2322,6 +3048,7 @@ def render_settings(cfg: Config, token: str, msg: str | None, ok: bool,
     hidden = f"<input type=hidden name=token value='{token}'>"
     mount_form = f"""
 <div class=panel id=s-mount><h3>Cache</h3>
+<p class=muted>{e(env.get("REMOTE") or "")}{" mounted at " + e(env["MOUNTPOINT"]) if env.get("MOUNTPOINT") else ""}{", cache in " + e(env["CACHE_DIR"]) if env.get("CACHE_DIR") else ""}.</p>
 <form method=post action=settings/mount>{hidden}{mount}
 <label class=check><input type=checkbox name=restart value=now checked>
 Restart the mount now so changes apply (anything playing pauses for a few seconds)</label>
@@ -2390,10 +3117,17 @@ the new mount doesn't show your files, SSHFS is put back.</p>
 <p>{e(mm["where"])} should be the cached rclone mount, but it isn't running, so Plex sees no
 media. Check <code>journalctl -u plex-cache-mount</code>.</p>{note_html}</div>"""
     warm_form = f"""
-<form method=post action=warm class=panel id=s-warm>{hidden}<h3>Pre-cache now</h3>
+<div class=panel id=s-warm><h3>Pre-cache now</h3>
+<p class=muted>Search your Plex library for a film or show.</p>
+<input id=psearch type=search placeholder="Search Plex" autocomplete=off aria-label="Search your Plex library">
+<div id=presults hidden></div>
+<form method=post action=precache/library id=ppick hidden>{hidden}<input type=hidden name=key>
+<div id=popts></div><button class=pri>Pre-cache</button></form>
+<details class=adv><summary>Or type a folder</summary>
+<form method=post action=warm>{hidden}
 {row("Folder or file", "<input name=path placeholder='TV/Some Show/Season 1' autocomplete=off>",
      "Path inside " + (env.get("MOUNTPOINT") or "the media folder") + ". Up to 500 files are queued.")}
-<button class=pri>Pre-cache</button></form>""" if has_mount else ""
+<button>Pre-cache folder</button></form></details></div>""" if has_mount else ""
     rec_form = f"""
 <form method=post action=settings/recommended class='panel recbox' id=s-rec>{hidden}
 <h3>Recommended settings</h3>
@@ -2424,6 +3158,171 @@ onchange="this.form.submit()"> Install updates automatically each night</label>
 <button class=pri>Save pre-cache settings</button>
 <span class=muted>Applies immediately.</span></form>
 {switch_form}{conn_form}{mount_form}{warm_form}{update_form}</section>"""
+
+
+UI_CSS = r"""
+.poster{width:56px;height:84px;border-radius:4px;flex:none;object-fit:cover;background:var(--line);box-shadow:0 1px 4px rgba(0,0,0,.3)}
+.poster.sm{width:28px;height:42px;border-radius:3px}
+.poster.tile{display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:16px;background:linear-gradient(160deg,hsl(var(--h) 45% 42%),hsl(calc(var(--h) + 40) 45% 26%))}
+.poster.sm.tile{font-size:10px}
+.scard{display:flex;gap:12px}.grow{flex:1;min-width:0}
+.ttl-t{font-weight:600}.ttl-t small{display:block;color:var(--muted);font-size:12px;font-weight:400}
+.stitle .ttl-t small{display:inline;font-size:inherit}.stitle .ttl-t small::before{content:" · "}
+.ep{color:var(--muted);font-weight:500}
+.t2 td{vertical-align:middle}.ttl{display:flex;gap:10px;align-items:center}
+.ib{padding:4px 9px;font-size:12px;border-radius:6px}.ib.x{color:var(--bad)}
+.actions{white-space:nowrap;text-align:right}
+.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
+.toolbar input{font:inherit;font-size:13px;padding:5px 8px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;width:160px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.seg button{border:0;border-radius:0;padding:5px 10px;font-size:12px;background:none;color:var(--muted)}.seg button.on{background:var(--btn);color:var(--fg)}
+details.healthline{margin:0;background:var(--card);border-left:4px solid var(--good);border-radius:6px;padding:10px 12px}
+details.healthline summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none}
+details.healthline summary::-webkit-details-marker{display:none}
+.chev{color:var(--muted);font-size:13px}.chev::after{content:" \25BE"}details[open] .chev::after{content:" \25B4"}
+details.healthline table{margin-top:8px}
+.stack{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--line);margin:8px 0 4px}
+.stack i{display:block;height:100%;border-right:2px solid var(--bg)}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.legend span::before{content:"";display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;background:var(--c)}
+.cgroup{border-bottom:1px solid var(--line);margin:0}.cgroup summary{list-style:none;cursor:pointer}
+.cgroup summary::-webkit-details-marker{display:none}
+.crow{display:flex;gap:10px;align-items:center;padding:6px 4px}
+.crow small{display:block;color:var(--muted);font-size:12px}
+.crow .num{width:72px;text-align:right}.crow .when{width:110px;color:var(--muted);font-size:13px}
+.crow .actions{width:96px}
+details.cgroup summary small::after{content:" \25B8"}details.cgroup[open] summary small::after{content:" \25BE"}
+table.sub{margin:0 0 8px 38px;width:calc(100% - 38px);font-size:14px}
+.tag{font-size:11px;font-weight:600;border:1px solid var(--line);color:var(--muted);border-radius:4px;padding:0 5px;margin-left:6px;white-space:nowrap}
+.tag.play{border-color:var(--good);color:var(--good)}.tag.warn{border-color:var(--warn);color:var(--warn)}
+.graph{position:relative}
+.graph .cross{position:absolute;bottom:0;height:60px;width:1px;background:var(--fg);opacity:.5;pointer-events:none}
+.graph .tip{position:absolute;top:-4px;transform:translateX(-50%);background:var(--fg);color:var(--bg);font-size:12px;font-weight:600;padding:2px 8px;border-radius:6px;white-space:nowrap;pointer-events:none;z-index:2}
+.graph .tip span{opacity:.7;font-weight:500;margin-right:6px}
+.graph .dotm{position:absolute;width:8px;height:8px;border-radius:50%;transform:translate(-50%,-50%);background:var(--bg);border:2px solid var(--fg);pointer-events:none}
+#psearch{width:100%;max-width:520px;box-sizing:border-box;font:inherit;padding:8px 10px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px}
+#presults{max-width:520px;border:1px solid var(--line);border-radius:8px;margin-top:6px;overflow:hidden;background:var(--bg)}
+#presults .res{display:flex;gap:10px;align-items:center;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;background:none;padding:8px 10px;margin:0;font-weight:400}
+#presults .res:last-child{border-bottom:0}#presults .res.sel{background:var(--card)}
+#presults .res small{display:block;color:var(--muted);font-size:12px}#presults p{margin:8px 10px}
+.picks{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.chip{font-size:13px;font-weight:600;border:1px solid var(--line);border-radius:999px;padding:4px 12px;cursor:pointer;background:var(--bg)}
+.chip input{position:absolute;opacity:0;pointer-events:none}
+.chip:has(input:checked){border-color:var(--info);color:var(--info)}
+.chip:has(input:focus-visible){outline:2px solid var(--accent)}
+#settings details.adv{margin-top:12px}
+@media (max-width:560px){.crow .when{display:none}.poster{width:44px;height:66px}}
+"""
+
+UI_JS = r"""
+  // Graphs: hover, or touch, to read the time and value.
+  function graphTip(ev) {
+    var svg = ev.target.closest && ev.target.closest(".graph svg");
+    if (!svg) return;
+    var g = svg.parentNode, raw = (g.dataset.v || "").split("|"), top = +raw[0] || 1,
+        vals = (raw[1] || "").split(","), pt = ev.touches ? ev.touches[0] : ev,
+        r = svg.getBoundingClientRect(), x = Math.max(0, Math.min(1, (pt.clientX - r.left) / r.width)),
+        v = vals[Math.min(vals.length - 1, Math.floor(x * vals.length))];
+    function el(c) { var n = g.querySelector("." + c); if (!n) { n = document.createElement("div"); n.className = c; g.appendChild(n); } n.style.left = (x * 100) + "%"; return n; }
+    var t = new Date((+g.dataset.end - (1 - x) * 86400) * 1000), now = new Date();
+    var when = (t.getDate() !== now.getDate() ? "Yesterday " : "") + ("0" + t.getHours()).slice(-2) + ":" + ("0" + t.getMinutes()).slice(-2);
+    var unit = g.dataset.unit, text = v === "" || v === undefined ? "no data" :
+        unit === "streams" ? v + (v === "1" ? " stream" : " streams") : v + " " + unit;
+    el("cross");
+    var tip = el("tip"); tip.textContent = ""; var s = document.createElement("span"); s.textContent = when;
+    tip.appendChild(s); tip.appendChild(document.createTextNode(text));
+    var dot = el("dotm");
+    dot.style.display = v === "" || v === undefined ? "none" : "";
+    dot.style.top = (svg.offsetTop + (58 - (+v) / top * 54) / 60 * svg.clientHeight) + "px";
+  }
+  document.addEventListener("mousemove", graphTip);
+  document.addEventListener("touchstart", graphTip, {passive: true});
+  document.addEventListener("touchmove", graphTip, {passive: true});
+  document.addEventListener("mouseout", function (ev) {
+    var svg = ev.target.closest && ev.target.closest(".graph svg");
+    if (svg && !svg.contains(ev.relatedTarget)) svg.parentNode.querySelectorAll(".tip,.cross,.dotm").forEach(function (n) { n.remove(); });
+  });
+  // In the cache: filter and sort.
+  var clist = document.getElementById("clist"), cfilter = document.getElementById("cfilter");
+  if (clist) {
+    cfilter.addEventListener("input", function () {
+      var q = cfilter.value.trim().toLowerCase();
+      [].forEach.call(clist.children, function (n) { n.hidden = q && n.dataset.title.indexOf(q) < 0; });
+    });
+    var sortBy = function (key) {
+      [].slice.call(clist.children).sort(function (a, b) {
+        return key === "title" ? a.dataset.title.localeCompare(b.dataset.title) : b.dataset[key] - a.dataset[key];
+      }).forEach(function (n) { clist.appendChild(n); });
+      document.querySelectorAll(".seg [data-sort]").forEach(function (b) { b.classList.toggle("on", b.dataset.sort === key); });
+      try { localStorage.setItem("plexcache-sort", key); } catch (e) {}
+    };
+    document.querySelectorAll(".seg [data-sort]").forEach(function (b) {
+      b.addEventListener("click", function () { sortBy(b.dataset.sort); });
+    });
+    try { var saved = localStorage.getItem("plexcache-sort"); if (saved && saved !== "size") sortBy(saved); } catch (e) {}
+  }
+  document.querySelectorAll("form[action='cache/remove']").forEach(function (f) {
+    f.addEventListener("click", function (ev) { ev.stopPropagation(); });  // not the row's fold
+  });
+  // Pre-cache by searching Plex.
+  var box = document.getElementById("psearch");
+  if (box) {
+    var res = document.getElementById("presults"), pick = document.getElementById("ppick"),
+        opts = document.getElementById("popts"), timer = null, seq = 0;
+    var tile = function (thumb, title) {
+      if (thumb) { var i = document.createElement("img"); i.className = "poster sm"; i.alt = ""; i.src = "poster?t=" + encodeURIComponent(thumb); return i; }
+      var t = document.createElement("span"); t.className = "poster sm tile"; t.style.setProperty("--h", (title.length * 47) % 360);
+      t.textContent = title.replace(/[^A-Za-z0-9 ]/g, "").split(" ").filter(Boolean).slice(0, 2).map(function (w) { return w[0]; }).join("").toUpperCase();
+      return t;
+    };
+    var say = function (text) { res.hidden = false; res.textContent = ""; var p = document.createElement("p"); p.className = "muted"; p.textContent = text; res.appendChild(p); };
+    var choose = function (item, btn) {
+      res.querySelectorAll(".res").forEach(function (b) { b.classList.toggle("sel", b === btn); });
+      fetch("search/item?k=" + encodeURIComponent(item.key), {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (d) {
+        if (d.error) { say(d.error); return; }
+        opts.textContent = "";
+        var h = document.createElement("b"); h.textContent = d.title + ": what to cache"; opts.appendChild(h);
+        var chips = document.createElement("div"); chips.className = "picks"; opts.appendChild(chips);
+        var line = document.createElement("p"); line.className = "muted"; opts.appendChild(line);
+        var go = pick.querySelector("button");
+        d.choices.forEach(function (c, n) {
+          var l = document.createElement("label"); l.className = "chip";
+          var r = document.createElement("input"); r.type = "radio"; r.name = "choice"; r.value = c.value; r.checked = n === 0;
+          l.appendChild(r); l.appendChild(document.createTextNode(c.name)); chips.appendChild(l);
+          var show = function () {
+            var fits = d.room_bytes === null || c.bytes <= d.room_bytes;
+            line.textContent = [c.label, c.count + (c.count === 1 ? " file" : " files"), "about " + c.size,
+              d.room === null ? "" : fits ? "fits (" + d.room + " free in the cache)" : "more than the " + d.room + " free in the cache"].filter(Boolean).join(" · ");
+            go.textContent = c.value === "all" && c.count === 1 ? "Pre-cache it" : "Pre-cache " + c.count + (c.count === 1 ? " file" : " files");
+          };
+          r.addEventListener("change", show); if (n === 0) show();
+        });
+        if (d.cached) { var k = document.createElement("p"); k.className = "muted"; k.textContent = d.cached + " already cached."; opts.appendChild(k); }
+        pick.querySelector("[name=key]").value = item.key; pick.hidden = false;
+      }).catch(function () { say("Couldn't get that from Plex."); });
+    };
+    var search = function () {
+      var q = box.value.trim(), my = ++seq;
+      if (q.length < 2) { res.hidden = true; return; }
+      fetch("search?q=" + encodeURIComponent(q), {cache: "no-store"}).then(function (r) { return r.json(); }).then(function (d) {
+        if (my !== seq) return;
+        if (d.error) { say(d.error); return; }
+        if (!d.results.length) { say("Nothing in your Plex library matches."); return; }
+        res.hidden = false; res.textContent = "";
+        d.results.forEach(function (item) {
+          var b = document.createElement("button"); b.type = "button"; b.className = "res";
+          b.appendChild(tile(item.thumb, item.title));
+          var t = document.createElement("span"), name = document.createElement("b"), info = document.createElement("small");
+          name.textContent = item.title; info.textContent = item.info; t.appendChild(name); t.appendChild(info); b.appendChild(t);
+          b.addEventListener("click", function () { choose(item, b); });
+          res.appendChild(b);
+        });
+      }).catch(function () { if (my === seq) say("Search didn't work. Is Plex running?"); });
+    };
+    box.addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(search, 300); });
+    box.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); clearTimeout(timer); search(); } });
+  }
+"""
 
 
 SETTINGS_CSS = """
@@ -2462,6 +3361,8 @@ cursor:pointer;margin:0!important;padding:0}.notice.good{background:var(--good)}
 PANEL_FOR_ACTION = {
     "settings/prefetch": "s-prefetch", "settings/mount": "s-mount", "restart-mount": "s-mount",
     "settings/connection": "s-conn", "settings/recommended": "s-rec", "warm": "s-warm",
+    "precache/library": "s-warm", "job/cancel": "status-jobs", "job/first": "status-jobs",
+    "jobs/pause": "status-jobs", "jobs/cancel-waiting": "status-jobs", "cache/remove": "status-cache",
     "switch/check": "s-switch", "switch/run": "s-switch",
     "update/check": "s-update", "update/run": "s-update", "update/auto": "s-update",
 }
@@ -2478,11 +3379,12 @@ def start_status_server(cfg: Config, pf: Prefetcher) -> http.server.ThreadingHTT
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 30  # a stalled client can't hold a thread forever
 
-        def _send(self, body: bytes, ctype: str, status: int = 200) -> None:
+        def _send(self, body: bytes, ctype: str, status: int = 200,
+                  cache: str = "no-store") -> None:
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             # Not to be framed by another site (clickjacking on the Update/Switch buttons).
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
@@ -2502,8 +3404,40 @@ def start_status_server(cfg: Config, pf: Prefetcher) -> http.server.ThreadingHTT
             self._send(b"Forbidden", "text/plain", 403)
             return False
 
+        def _json(self, obj: dict) -> None:
+            self._send(json.dumps(obj).encode(), "application/json")
+
         def do_GET(self):
             if not self._authorized():
+                return
+            url = urllib.parse.urlsplit(self.path)
+            route, query = url.path.rstrip("/"), urllib.parse.parse_qs(url.query)
+            arg = lambda k: (query.get(k) or [""])[-1]  # noqa: E731
+            if route.endswith(("/poster", "/search", "/search/item")) or route in (
+                    "poster", "search", "search/item"):
+                if pf.plex is None:
+                    self._send(b"Plex isn't connected", "text/plain", 404)
+                    return
+                try:
+                    if route.endswith("poster"):
+                        img = poster(pf.plex, arg("t"))
+                        if not img:
+                            self._send(b"No poster", "text/plain", 404)
+                            return
+                        self._send(img, "image/png" if img.startswith(b"\x89PNG") else "image/jpeg",
+                                   cache="private, max-age=86400")
+                    elif route.endswith("item"):
+                        self._json(library_options(cfg, pf, pf.plex, arg("k")))
+                    else:
+                        self._json({"results": search_library(pf.plex, arg("q"))})
+                except SettingsError as err:
+                    self._json({"error": str(err)})
+                except (OSError, ET.ParseError, http.client.HTTPException) as err:
+                    log.info("web: Plex request failed: %s", err)
+                    if route.endswith("poster"):
+                        self._send(b"No poster", "text/plain", 404)
+                    else:
+                        self._json({"error": "Couldn't reach Plex. Is it running?"})
                 return
             data = status_data(cfg, pf)
             if self.path.rstrip("/").endswith("/api/status"):
@@ -2517,7 +3451,8 @@ def start_status_server(cfg: Config, pf: Prefetcher) -> http.server.ThreadingHTT
                     note = messages.pop(m.group(1), {})
             msg, ok, prefill = note.get("text"), note.get("ok", True), note.get("conn")
             settings = render_settings(cfg, token, msg, ok, prefill) if cfg.path else ""
-            self._send(render_status(data, settings).encode(), "text/html; charset=utf-8")
+            page = render_status(data, settings, token if cfg.path else "", cache_contents(cfg))
+            self._send(page.encode(), "text/html; charset=utf-8")
 
         def do_POST(self):
             if not self._authorized():
@@ -2536,7 +3471,8 @@ def start_status_server(cfg: Config, pf: Prefetcher) -> http.server.ThreadingHTT
                 return
             action = self.path.split("?")[0].rstrip("/").rsplit("/", 2)[-2:]
             note: dict = {}
-            changes = action[0] == "settings" or action[-1] in ("auto", "restart-mount")
+            changes = (action[0] == "settings" or action[-1] in ("auto", "restart-mount")
+                       or action == ["cache", "remove"])
             locked = False
             try:
                 if changes:
@@ -2576,6 +3512,24 @@ def start_status_server(cfg: Config, pf: Prefetcher) -> http.server.ThreadingHTT
                             "Run: sudo systemctl restart plex-cache-mount")
                 elif action[-1] == "warm":
                     text = warm_path(cfg, pf, form.get("path", ""))
+                elif action == ["precache", "library"]:
+                    if pf.plex is None:
+                        raise SettingsError("Plex isn't connected.")
+                    text = precache_library(cfg, pf, pf.plex, form.get("key", ""),
+                                            form.get("choice", ""))
+                elif action == ["job", "cancel"]:
+                    text = ("Cancelled." if pf.cancel(form.get("path", ""))
+                            else "That download had already finished.")
+                elif action == ["job", "first"]:
+                    text = ("Moved to the front of the queue." if pf.do_first(form.get("path", ""))
+                            else "That download has already started or finished.")
+                elif action == ["jobs", "cancel-waiting"]:
+                    text = f"Cancelled {pf.cancel_waiting()} waiting download(s)."
+                elif action == ["jobs", "pause"]:
+                    pf.set_paused(form.get("paused") == "1")
+                    text = "Downloads paused." if pf.hold.is_set() else "Downloads resumed."
+                elif action == ["cache", "remove"]:
+                    text = queue_removal(cfg, pf, [p for p in form.get("paths", "").split("\n") if p])
                 else:
                     self._send(b"Not found", "text/plain", 404)
                     return
