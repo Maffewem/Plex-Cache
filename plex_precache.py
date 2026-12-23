@@ -12,8 +12,10 @@ Standard library only, so it runs on any Swizzin box with python3.
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import configparser
+import hashlib
 import heapq
 import html
 import http.client
@@ -37,7 +39,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-__version__ = "1.4.2"
+__version__ = "1.4.3"
 __released__ = "2026-12-22"
 
 log = logging.getLogger("plex-precache")
@@ -419,23 +421,24 @@ class Prefetcher:
         self.blocked: dict[str, str] = {}  # mountpoint -> fstype we won't prefetch on
 
     def submit(self, path: str, start: int = 0, end: int | None = None,
-               prio: int = PRIO_PLAYING, owner: str | None = None) -> None:
+               prio: int = PRIO_PLAYING, owner: str | None = None) -> bool:
+        """Queue a file; True if it's now queued or already being read."""
         with self.cv:
             job = self.active.get(path)
             if job is not None:
                 self._promote(job, start, end, prio, owner)
-                return
+                return True
             # Caching only the start (next episode, On Deck) doesn't count
             # as done once the file is actually played.
             finished = self.done.get(path) or (self.heads.get(path) if end else None)
             if finished and time.time() - finished < self.cfg.remember:
-                return
+                return False
             tail = self.tails.get(path)
             if (tail and end is None and start >= tail[0]
                     and time.time() - tail[1] < self.cfg.remember):
-                return
+                return False
         if self.cfg.require_cache_mount and self.uncached_mount(path):
-            return
+            return False
         # File checks happen outside the lock: on a busy network mount a stat
         # can take seconds, and holding the lock would stall polling and the
         # status page.
@@ -443,18 +446,25 @@ class Prefetcher:
             if path not in self.warned:
                 self.warned.add(path)
                 log.warning("not found locally (check [path_map]): %s", path)
-            return
+            return False
         if prio != PRIO_PLAYING and not self.has_room(path, start, end):
-            return
+            return False
         job = Job(path, start, end, prio, owner)
         with self.cv:
             if path in self.active:
                 self._promote(self.active[path], start, end, prio, owner)
-                return
+                return True
             self.active[path] = job
             heapq.heappush(self.queue, (prio, next(self.counter), job))
             self.cv.notify()
         log.info("queued %s from %d MB (prio %d)", path, start // MB, prio)
+        return True
+
+    def pending_bytes(self) -> int:
+        """What the queued and running downloads still have to read."""
+        with self.cv:
+            return sum(max(0, (min(j.end, j.size) if j.end else j.size) - j.pos)
+                       for j in self.active.values())
 
     def _promote(self, job: Job, start: int, end: int | None, prio: int,
                  owner: str | None) -> None:
@@ -515,7 +525,8 @@ class Prefetcher:
             return True
         size = _size_or_zero(path)
         need = max(0, (size if end is None else min(end, size)) - start)
-        free = shutil.disk_usage(self.cfg.cache_dir).free
+        # Downloads already queued will use some of what's free now.
+        free = shutil.disk_usage(self.cfg.cache_dir).free - self.pending_bytes()
         if free - need < self.cfg.min_free:
             log.info("skipping %s: %d MB would leave less than %d MB free in %s",
                      path, need // MB, self.cfg.min_free // MB, self.cfg.cache_dir)
@@ -926,6 +937,9 @@ def status_data(cfg: Config, pf: Prefetcher) -> dict:
                                           "READ_AHEAD", "BUFFER_SIZE")},
     }
     data["mem_available"] = mem_available()
+    sftp = sftp_settings(cfg)
+    if sftp and not sftp["parser"][SFTP_SECTION].get("known_hosts_file"):
+        data["host_unchecked"] = sftp["host"]
     data["poll_interval"] = cfg.poll_interval
     data["streams"] = [stream_health(s, data) for s in data["sessions"]]
     data["checks"] = system_checks(data)
@@ -1080,6 +1094,11 @@ def system_checks(d: dict) -> list[dict]:
         checks.append({"level": BAD, "title": "Media mount", "detail":
             f"{mnt} is {fstype}, which can't keep a disk cache. Pre-caching is paused there "
             f"because it would only compete with Plex for the same link.{hint}"})
+
+    if d.get("host_unchecked"):
+        checks.append({"level": INFO, "title": "Media server", "detail":
+            f"The identity of {d['host_unchecked']} isn't being checked. To turn that on, use "
+            "Test and save under Settings, Connection, and confirm its fingerprints."})
 
     disk = c.get("disk")
     if disk:
@@ -1727,11 +1746,26 @@ def _write_in_place(path: str, text: str) -> None:
     with open(path, "r+") as f:
         f.write(text)
         f.truncate()
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def reload_config(cfg: Config) -> None:
     fresh = Config(cfg.path)
     cfg.__dict__.update(fresh.__dict__)
+
+
+def save_config(cfg: Config, values: dict) -> None:
+    """Write [plex] settings and load them; if they don't load, put the file back."""
+    with open(cfg.path) as f:
+        before = f.read()
+    try:
+        update_ini(cfg.path, values)
+        reload_config(cfg)
+    except (configparser.Error, ValueError, SystemExit) as err:
+        _write_in_place(cfg.path, before)
+        raise SettingsError(f"{cfg.path} couldn't be loaded with those settings, so nothing "
+                            f"was changed: {err}")
 
 
 def systemctl_restart(unit: str) -> bool:
@@ -1768,6 +1802,7 @@ def restart_mount_or_revert(backups: dict) -> str:
 
 SFTP_SECTION = "plexcache-sftp"  # the remote install.sh --sftp writes
 CONF_DIR = "/etc/plex-precache"
+STATE_DIR = "/var/lib/plex-precache"  # the service user can create files here
 HOST_RE = re.compile(r"^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*)$")
 USER_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$")
 # Safe both in rclone and when root scripts source the env file.
@@ -1828,15 +1863,20 @@ def validate_connection(form: dict, cur: dict) -> dict:
     return v
 
 
+def known_hosts_name(host: str, port: str) -> str:
+    return host if int(port) == 22 else f"[{host}]:{int(port)}"
+
+
 def known_hosts_has(path: str, host: str, port: str) -> bool:
+    name = known_hosts_name(host, port)
     try:
         with open(path) as f:
-            text = f.read()
+            for line in f:
+                parts = line.split()
+                if len(parts) > 2 and name in parts[0].split(","):
+                    return True
     except OSError:
         return False
-    if re.search(rf"(^|,|\[){re.escape(host)}[\],\s]", text, re.M):
-        return True
-    name = host if port == "22" else f"[{host}]:{port}"
     try:  # hashed entries
         return subprocess.run(["ssh-keygen", "-F", name, "-f", path], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, timeout=10).returncode == 0
@@ -1844,28 +1884,76 @@ def known_hosts_has(path: str, host: str, port: str) -> bool:
         return False
 
 
-def connection_conf(cur: dict, v: dict, key_file: str) -> tuple[str, bool]:
-    """rclone.conf text for the new settings, and whether the host key is checked."""
+class UnknownHostError(SettingsError):
+    """The server's host key hasn't been confirmed; `keys` is what it presented."""
+
+    def __init__(self, msg: str, keys: dict):
+        super().__init__(msg)
+        self.keys = keys  # fingerprint -> key type
+
+
+def scan_host_keys(host: str, port: str) -> dict:
+    """The server's current host keys, as {fingerprint: known_hosts line}."""
+    try:
+        out = subprocess.run(["ssh-keyscan", "-T", "10", "-p", str(int(port)), host],
+                             capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise SettingsError(f"Couldn't read {host}'s host key: {err}.")
+    keys = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if line.startswith("#") or len(parts) < 3:
+            continue
+        try:
+            digest = hashlib.sha256(base64.b64decode(parts[2], validate=True)).digest()
+        except ValueError:
+            continue
+        fp = "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+        keys[fp] = f"{known_hosts_name(host, port)} {parts[1]} {parts[2]}"
+    if not keys:
+        raise SettingsError(f"Couldn't connect to {host} on port {port} to read its host key.")
+    return keys
+
+
+def confirmed_host_keys(cur: dict, v: dict, trusted: str) -> tuple[str, list[str]]:
+    """(known_hosts file, lines to add to it) for a server whose identity is confirmed.
+
+    Raises UnknownHostError unless the server is in a known_hosts file already, or
+    every key it presents now is one the person confirmed (`trusted`, fingerprints
+    separated by commas).
+    """
+    ours = os.path.join(STATE_DIR, "known_hosts")
+    for path in (cur["parser"][SFTP_SECTION].get("known_hosts_file"),
+                 os.path.join(CONF_DIR, "known_hosts"), ours):
+        if path and known_hosts_has(path, v["host"], v["port"]):
+            return path, []
+    keys = scan_host_keys(v["host"], v["port"])
+    if not set(keys) <= set(trusted.split(",")):
+        raise UnknownHostError(
+            f"{v['host']} hasn't been confirmed as your media server yet. Check its "
+            "fingerprints under Connection, tick the box if they match, and try again. "
+            "Nothing was changed.", {fp: line.split()[1] for fp, line in keys.items()})
+    return ours, list(keys.values())
+
+
+def connection_conf(cur: dict, v: dict, key_file: str, known_hosts: str) -> str:
+    """rclone.conf text for the new settings."""
     cp = configparser.RawConfigParser()
     cp.read_dict({s: dict(cur["parser"][s]) for s in cur["parser"].sections()})
     sec = cp[SFTP_SECTION]
     sec["host"], sec["user"], sec["port"], sec["key_file"] = v["host"], v["user"], v["port"], key_file
-    kh = sec.get("known_hosts_file") or os.path.join(CONF_DIR, "known_hosts")
-    verified = known_hosts_has(kh, v["host"], v["port"])
-    if verified:
-        sec["known_hosts_file"] = kh
-    else:
-        sec.pop("known_hosts_file", None)
+    sec["known_hosts_file"] = known_hosts
     out = io.StringIO()
     cp.write(out)
-    return out.getvalue(), verified
+    return out.getvalue()
 
 
 def rclone_bin() -> str:
     return shutil.which("rclone") or "/usr/bin/rclone"
 
 
-def test_connection(cur: dict, v: dict) -> tuple[bool, str, bool]:
+def test_connection(cur: dict, v: dict, known_hosts: str, new_hosts: list[str]
+                    ) -> tuple[bool, str]:
     """List the remote folder with the new settings without touching the live ones."""
     remote = f"{SFTP_SECTION}:{v['path']}"
     with tempfile.TemporaryDirectory(prefix="plexcache-test-") as tmp:
@@ -1874,7 +1962,11 @@ def test_connection(cur: dict, v: dict) -> tuple[bool, str, bool]:
             key_file = os.path.join(tmp, "key")
             with open(os.open(key_file, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
                 f.write(v["key"])
-        text, verified = connection_conf(cur, v, key_file)
+        if new_hosts:  # confirmed just now; only saved with the settings
+            known_hosts = os.path.join(tmp, "known_hosts")
+            with open(known_hosts, "w") as f:
+                f.write("\n".join(new_hosts) + "\n")
+        text = connection_conf(cur, v, key_file, known_hosts)
         conf = os.path.join(tmp, "rclone.conf")
         with open(os.open(conf, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
             f.write(text)
@@ -1884,13 +1976,13 @@ def test_connection(cur: dict, v: dict) -> tuple[bool, str, bool]:
                                   "--low-level-retries", "1", remote],
                                  capture_output=True, text=True, timeout=90)
         except (OSError, subprocess.TimeoutExpired) as err:
-            return False, f"Couldn't connect to {v['host']}: {err}.", verified
+            return False, f"Couldn't connect to {v['host']}: {err}."
     if res.returncode != 0:
         lines = [l for l in res.stderr.splitlines() if l.strip()]
         why = re.sub(r"^\S+ \S+ (ERROR|NOTICE|Failed)\s*:\s*", "", lines[-1] if lines else "")
-        return False, f"Couldn't connect to {v['host']}: {why[:300] or 'rclone failed'}.", verified
+        return False, f"Couldn't connect to {v['host']}: {why[:300] or 'rclone failed'}."
     n = len([l for l in res.stdout.splitlines() if l.strip()])
-    return True, f"Connected to {v['host']}: {n} item(s) in {v['path']}.", verified
+    return True, f"Connected to {v['host']}: {n} item(s) in {v['path']}."
 
 
 def apply_connection(cfg: Config, form: dict) -> str:
@@ -1899,10 +1991,8 @@ def apply_connection(cfg: Config, form: dict) -> str:
         raise SettingsError("The connection wasn't set up by Plex-Cache, so it can't be "
                             "changed here. Run install.sh --sftp to set it up.")
     v = validate_connection(form, cur)
-    ok, msg, verified = test_connection(cur, v)
-    if not verified:
-        msg += (f" Note: there's no known_hosts entry for {v['host']}, so its host key "
-                "isn't checked.")
+    known_hosts, new_hosts = confirmed_host_keys(cur, v, form.get("trust") or "")
+    ok, msg = test_connection(cur, v, known_hosts, new_hosts)
     if not ok:
         raise SettingsError(msg + (" Nothing was changed." if form.get("do") != "test" else ""))
     if form.get("do") == "test":
@@ -1915,9 +2005,12 @@ def apply_connection(cfg: Config, form: dict) -> str:
     for path in [cur["conf"], cfg.mount_env] + ([key_file] if v["key"] else []):
         with open(path) as f:
             backups[path] = f.read()
+    if new_hosts:
+        with open(known_hosts, "a") as f:
+            f.write("\n".join(new_hosts) + "\n")
     if v["key"]:
         _write_in_place(key_file, v["key"])
-    _write_in_place(cur["conf"], connection_conf(cur, v, key_file)[0])
+    _write_in_place(cur["conf"], connection_conf(cur, v, key_file, known_hosts))
     update_env(cfg.mount_env, {"REMOTE": f"{SFTP_SECTION}:{v['path']}",
                                "MOUNTPOINT": v["mountpoint"]})
     result = restart_mount_or_revert(backups)
@@ -1940,8 +2033,7 @@ def apply_connection(cfg: Config, form: dict) -> str:
 
 def apply_prefetch_settings(cfg: Config, pf: "Prefetcher", form: dict) -> str:
     values = validate_prefetch(form)
-    update_ini(cfg.path, values)
-    reload_config(cfg)
+    save_config(cfg, values)
     pf.ensure_workers()
     return "Pre-cache settings saved and applied."
 
@@ -1957,8 +2049,11 @@ def apply_mount_settings(cfg: Config, form: dict) -> str:
     update_env(cfg.mount_env, values)
     # The prefetcher's pre-cache floor follows the mount's.
     floor_gb = max(0, round((parse_size(values["CACHE_MIN_FREE"]) or 0) / 1024 / MB))
-    update_ini(cfg.path, {"min_free_gb": str(floor_gb)})
-    reload_config(cfg)
+    try:
+        save_config(cfg, {"min_free_gb": str(floor_gb)})
+    except SettingsError:
+        _write_in_place(cfg.mount_env, before)
+        raise
     if form.get("restart") == "now":
         result = restart_mount_or_revert({cfg.mount_env: before})
         if result == "ok":
@@ -1982,8 +2077,7 @@ def apply_recommended(cfg: Config, pf: "Prefetcher", form: dict) -> str:
         return apply_mount_settings(cfg, {**current, **rec["mount"],
                                           "restart": form.get("restart", "")}
                                     ).replace("Cache settings", "Recommended settings")
-    update_ini(cfg.path, {"min_free_gb": rec["prefetch"]["min_free_gb"]})
-    reload_config(cfg)
+    save_config(cfg, {"min_free_gb": rec["prefetch"]["min_free_gb"]})
     return "Recommended settings saved and applied."
 
 
@@ -2032,42 +2126,34 @@ def version_label(version: str = __version__, released: str = __released__) -> s
     return f"{version} ({day})"
 
 
-def latest_release() -> tuple[str, str] | None:
-    """(version, released) of the newest version on GitHub, read from its source."""
-    url = UPDATE_REPO.replace("github.com", "raw.githubusercontent.com") + \
-        "/main/plex_precache.py"
-    try:
-        with urllib.request.urlopen(url, timeout=15) as resp:
-            head = resp.read(4096).decode("utf-8", "replace")
-    except OSError:
-        return None
-    v = re.search(r'^__version__ = "([^"]+)"', head, re.M)
-    r = re.search(r'^__released__ = "([^"]+)"', head, re.M)
-    return (v.group(1), r.group(1) if r else "") if v else None
-
-
 def version_tuple(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
 
 
-def check_for_update() -> str:
+def latest_release() -> str | None:
+    """The newest released version (highest vX.Y.Z tag); None if there are none yet."""
     try:
-        out = subprocess.run(["git", "ls-remote", UPDATE_REPO, "refs/heads/main"],
-                             capture_output=True, text=True, timeout=30).stdout
+        res = subprocess.run(["git", "ls-remote", "--tags", "--refs", UPDATE_REPO, "v*"],
+                             capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
-        out = ""
-    latest = out[:7]
-    if not latest:
+        res = None
+    if res is None or res.returncode != 0:
         raise SettingsError("Couldn't reach GitHub to check for updates.")
-    if latest == installed_version():
+    found = re.findall(r"refs/tags/v(\d+\.\d+\.\d+)$", res.stdout, re.M)
+    return max(found, key=version_tuple) if found else None
+
+
+def check_for_update() -> str:
+    latest = latest_release()
+    if latest is None:
+        return f"No releases have been published yet; you have {version_label()}."
+    if version_tuple(latest) < version_tuple(__version__):
+        return (f"You're on {version_label()}, which is newer than the latest release "
+                f"({latest}). Nothing to update.")
+    if version_tuple(latest) == version_tuple(__version__):
         return f"You're on the latest version, {version_label()}."
-    rel = latest_release()
-    if rel and version_tuple(rel[0]) < version_tuple(__version__):
-        return (f"You're on {version_label()}, which is newer than the released "
-                f"version ({rel[0]}). Nothing to update.")
-    name = f"Version {version_label(*rel)}" if rel and rel[0] != __version__ else \
-        f"A newer build ({latest})"
-    return f"{name} is available; you have {version_label()}. Use Update now to install it."
+    return (f"Version {latest} is available; you have {version_label()}. "
+            "Use Update now to install it.")
 
 
 def start_update() -> str:
@@ -2150,8 +2236,7 @@ def start_switch() -> str:
 
 def set_auto_update(cfg: Config, form: dict) -> str:
     on = form.get("auto_update") in ("on", "true", "1")
-    update_ini(cfg.path, {"auto_update": "true" if on else "false"})
-    reload_config(cfg)
+    save_config(cfg, {"auto_update": "true" if on else "false"})
     return ("Automatic updates on: new versions install around 04:30 each night."
             if on else "Automatic updates off.")
 
@@ -2168,9 +2253,24 @@ def warm_path(cfg: Config, pf: "Prefetcher", rel: str) -> str:
         raise SettingsError("Nothing found at that path.")
     files = [target] if os.path.isfile(target) else list(itertools.islice(
         (os.path.join(d, n) for d, _s, ns in os.walk(target) for n in sorted(ns)), 500))
-    for f in files:
-        pf.submit(f, prio=PRIO_MANUAL)
-    return f"Queued {len(files)} file(s) from {rel or '/'} for pre-caching."
+    # More than the cache holds would only push out what was just downloaded.
+    cap = parse_size(read_env_file(cfg.mount_env).get("CACHE_MAX_SIZE"))
+    queued = 0
+    for i, f in enumerate(files):
+        with pf.cv:
+            known = f in pf.done or f in pf.active
+        if not known and ((cap and pf.pending_bytes() + _size_or_zero(f) > cap)
+                          or not pf.has_room(f, 0, None)):
+            left = len(files) - i
+            if not queued:
+                raise SettingsError(f"There isn't room in the cache for {os.path.basename(f)}, so "
+                                    "nothing was queued.")
+            return (f"Queued {queued} file(s) from {rel or '/'} for pre-caching. The other {left} "
+                    "won't fit in the cache alongside them.")
+        queued += pf.submit(f, prio=PRIO_MANUAL)
+    if not queued:
+        return "Nothing to queue: those files are already cached, or can't be."
+    return f"Queued {queued} file(s) from {rel or '/'} for pre-caching."
 
 
 def render_settings(cfg: Config, token: str, msg: str | None, ok: bool,
@@ -2236,6 +2336,16 @@ Restart the mount now so changes apply (anything playing pauses for a few second
         def inp(name: str, label: str, help_: str, extra: str = "") -> str:
             return row(label, f"<input name={name} value='{e(str(vals.get(name, '')))}' "
                        f"autocomplete=off spellcheck=false {extra}>", help_)
+        trust = ""
+        if vals.get("hostkeys"):
+            fps = "".join(f"<br><code>{e(fp)}</code> {e(kind)}"
+                          for fp, kind in vals["hostkeys"].items())
+            trust = f"""<div class=field><span>Is this your media server?</span>
+{e(str(vals.get("host", "")))} identifies itself with:{fps}
+<div class=muted>To check, run this on the media server and compare:
+<code>for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $k; done</code></div>
+<label class=check><input type=checkbox name=trust value='{e(",".join(vals["hostkeys"]))}'{" checked" if vals.get("trusted") else ""}>
+They match; trust this server</label></div>"""
         conn_form = f"""
 <form method=post action=settings/connection class=panel id=s-conn>{hidden}
 <h3>Connection to your media server</h3>
@@ -2247,6 +2357,7 @@ Restart the mount now so changes apply (anything playing pauses for a few second
      "point here, so only change it if you'll update them too.")}
 {row("New SSH private key", "<textarea name=key rows=3 placeholder='Leave blank to keep the current key' spellcheck=false></textarea>",
      "Only needed if the server's key changed. Paste it again when saving after a test.")}
+{trust}
 <button name=do value=test>Test connection</button>
 <button class=pri name=do value=save>Test and save</button>
 <p class=muted>Saving tests the connection first and changes nothing if it fails. It then
@@ -2361,6 +2472,8 @@ def start_status_server(cfg: Config, pf: Prefetcher) -> http.server.ThreadingHTT
     # What each save said, by id, so the page that asked gets its own answer.
     messages: dict = {}
     msg_lock = threading.Lock()
+    # One change to the settings files at a time, from whichever tab.
+    change_lock = threading.Lock()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 30  # a stalled client can't hold a thread forever
@@ -2423,7 +2536,14 @@ def start_status_server(cfg: Config, pf: Prefetcher) -> http.server.ThreadingHTT
                 return
             action = self.path.split("?")[0].rstrip("/").rsplit("/", 2)[-2:]
             note: dict = {}
+            changes = action[0] == "settings" or action[-1] in ("auto", "restart-mount")
+            locked = False
             try:
+                if changes:
+                    locked = change_lock.acquire(timeout=5)
+                    if not locked:
+                        raise SettingsError("Another change is still being applied, so this one "
+                                            "wasn't saved. Try again in a minute.")
                 if action == ["settings", "prefetch"]:
                     text = apply_prefetch_settings(cfg, pf, form)
                 elif action == ["settings", "mount"]:
@@ -2432,6 +2552,9 @@ def start_status_server(cfg: Config, pf: Prefetcher) -> http.server.ThreadingHTT
                     # Keep what was typed (not the key) so a test can be followed by a save.
                     note["conn"] = {k: form.get(k, "") for k in
                                     ("host", "user", "port", "path", "mountpoint")}
+                    if form.get("trust"):  # keep the box ticked from a test to a save
+                        note["conn"].update(trusted=True, hostkeys={
+                            fp: "" for fp in form["trust"].split(",")})
                     text = apply_connection(cfg, form)
                     if form.get("do") != "test":
                         note.pop("conn", None)
@@ -2461,6 +2584,11 @@ def start_status_server(cfg: Config, pf: Prefetcher) -> http.server.ThreadingHTT
                 log.info("web: %s", text)
             except (SettingsError, OSError) as err:
                 note.update(text=str(err), ok=False)
+                if isinstance(err, UnknownHostError):
+                    note["conn"].update(trusted=False, hostkeys=err.keys)
+            finally:
+                if locked:
+                    change_lock.release()
             msg_id = secrets.token_urlsafe(8)
             with msg_lock:
                 messages[msg_id] = note

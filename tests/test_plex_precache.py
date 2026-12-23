@@ -507,6 +507,15 @@ class RcloneSettingsTests(unittest.TestCase):
         os.chmod(os.path.join(bindir, "rclone"), 0o755)
         self.old_path = os.environ["PATH"]
         os.environ["PATH"] = bindir + os.pathsep + self.old_path
+        self.hosts = os.path.join(d, "known_hosts")
+        with open(self.hosts, "w") as f:
+            f.write("[new.example]:2222,[bad.example]:2222 ssh-ed25519 AAAA\n")
+        self.state = os.path.join(d, "state")
+        os.mkdir(self.state)
+        for name, value in (("CONF_DIR", d), ("STATE_DIR", self.state)):
+            patch = mock.patch.object(pp, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.restarts = []
         self.real_restart = pp.restart_mount_or_revert
         pp.restart_mount_or_revert = lambda backups: self.restarts.append(backups) or "ok"
@@ -542,8 +551,7 @@ class RcloneSettingsTests(unittest.TestCase):
 
     def test_save_writes_conf_env_and_key_then_restarts(self):
         key = "-----BEGIN OPENSSH PRIVATE KEY-----\r\nabc\r\n-----END OPENSSH PRIVATE KEY-----"
-        with mock.patch.object(pp, "CONF_DIR", self.tmp.name):
-            msg = pp.apply_connection(self.cfg, self.form(key=key))
+        msg = pp.apply_connection(self.cfg, self.form(key=key))
         self.assertIn("Saved and the mount restarted", msg)
         conf = open(self.conf).read()
         self.assertIn("host = new.example", conf)
@@ -554,6 +562,71 @@ class RcloneSettingsTests(unittest.TestCase):
         # The restart got the old files to put back if the mount won't start.
         self.assertEqual(self.restarts[0][self.key], "old key\n")
         self.assertIn("old.example", self.restarts[0][self.conf])
+
+    def test_unknown_server_must_be_confirmed(self):
+        os.remove(self.hosts)
+        keys = {"SHA256:aaa": "[new.example]:2222 ssh-ed25519 QUFB",
+                "SHA256:bbb": "[new.example]:2222 ssh-rsa QkJC"}
+        before = open(self.conf).read()
+        with mock.patch.object(pp, "scan_host_keys", return_value=keys):
+            for trust in ("", "SHA256:aaa", "SHA256:zzz"):  # every key must be confirmed
+                with self.assertRaises(pp.UnknownHostError) as caught:
+                    pp.apply_connection(self.cfg, self.form(trust=trust))
+                self.assertEqual(caught.exception.keys,
+                                 {"SHA256:aaa": "ssh-ed25519", "SHA256:bbb": "ssh-rsa"})
+            self.assertFalse(os.path.exists(self.seen))  # rclone never ran
+            self.assertEqual(open(self.conf).read(), before)
+            trust = "SHA256:aaa,SHA256:bbb"
+            pp.apply_connection(self.cfg, self.form(trust=trust, do="test"))
+            ours = os.path.join(self.state, "known_hosts")
+            self.assertFalse(os.path.exists(ours))
+            self.assertIn("known_hosts_file = ", open(self.seen).read())
+            pp.apply_connection(self.cfg, self.form(trust=trust))
+        self.assertEqual(open(ours).read().splitlines(), list(keys.values()))
+        self.assertIn(f"known_hosts_file = {ours}", open(self.conf).read())
+        pp.apply_connection(self.cfg, self.form())  # known from now on
+
+    def test_known_hosts_match_includes_the_port(self):
+        self.assertTrue(pp.known_hosts_has(self.hosts, "new.example", "2222"))
+        self.assertFalse(pp.known_hosts_has(self.hosts, "new.example", "22"))
+
+    def test_page_asks_to_confirm_fingerprints(self):
+        page = pp.render_settings(self.cfg, "t", "x", False,
+                                  {"host": "h", "hostkeys": {"SHA256:<a>": "ssh-rsa"}})
+        self.assertIn("name=trust value='SHA256:&lt;a&gt;'>", page)
+        self.assertNotIn("name=trust", pp.render_settings(self.cfg, "t", None, True))
+
+    def test_settings_that_do_not_load_are_put_back(self):
+        before = open(self.ini).read()
+        with self.assertRaisesRegex(pp.SettingsError, "nothing was changed"):
+            pp.save_config(self.cfg, {"workers": "lots"})
+        self.assertEqual(open(self.ini).read(), before)
+        self.assertEqual(self.cfg.workers, 2)
+
+    def test_warm_stops_when_the_cache_would_be_full(self):
+        for i in range(4):
+            with open(os.path.join(self.mnt, f"e{i}.mkv"), "wb") as f:
+                f.truncate(400 * pp.MB)
+        pp.update_env(self.env, {"CACHE_MAX_SIZE": "1G"})
+        self.cfg.min_free = 0
+        pf = pp.Prefetcher(self.cfg)
+        self.assertRegex(pp.warm_path(self.cfg, pf, ""), "Queued 2 file.*other 2 won't fit")
+        self.assertEqual(len(pf.active), 2)
+        with self.assertRaisesRegex(pp.SettingsError, "isn't room"):
+            pp.warm_path(self.cfg, pf, "e3.mkv")
+
+    def test_free_space_check_counts_queued_downloads(self):
+        paths = []
+        for i in range(2):
+            paths.append(os.path.join(self.mnt, f"e{i}.mkv"))
+            with open(paths[-1], "wb") as f:
+                f.truncate(400 * pp.MB)
+        pf = pp.Prefetcher(self.cfg)
+        self.cfg.min_free = 10 * pp.MB
+        usage = mock.Mock(free=600 * pp.MB)
+        with mock.patch.object(pp.shutil, "disk_usage", return_value=usage):
+            self.assertTrue(pf.submit(paths[0], prio=pp.PRIO_NEXT))
+            self.assertFalse(pf.submit(paths[1], prio=pp.PRIO_NEXT))
 
     def test_rejects_unsafe_values(self):
         for bad in ({"host": "a.example; rm -rf /"}, {"user": "me me"}, {"port": "0"},
@@ -972,6 +1045,41 @@ class SkippedTests(unittest.TestCase):
         out = pp.stream_health({"file": "/m/a.mkv", "state": "playing"}, d)
         self.assertEqual(out["level"], pp.BAD)
         self.assertIn("Input/output error", out["detail"])
+
+
+class ReleaseTests(unittest.TestCase):
+    """Updates come from vX.Y.Z tags only."""
+
+    def check(self, tags, code=0):
+        out = "".join(f"abc\trefs/tags/{t}\n" for t in tags)
+        with mock.patch.object(pp.subprocess, "run",
+                               return_value=mock.Mock(returncode=code, stdout=out)):
+            return pp.check_for_update()
+
+    def test_check_uses_the_highest_tag(self):
+        self.assertIn("No releases", self.check([]))
+        self.assertIn("Version 99.10.0 is available", self.check(["v99.9.0", "v99.10.0", "vNext"]))
+        self.assertIn("latest version", self.check([f"v{pp.__version__}"]))
+        self.assertIn("newer than", self.check(["v0.1.0", "v99.0.0-beta"]))
+        with self.assertRaises(pp.SettingsError):
+            self.check([], code=128)
+
+    def test_updater_script_check(self):
+        script = os.path.join(os.path.dirname(__file__), "..", "plex-cache-update")
+        with tempfile.TemporaryDirectory() as d:
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                "-C", d, *args], check=True, capture_output=True)
+
+            def check():
+                return subprocess.run(["bash", script, "--check"], capture_output=True, text=True,
+                                      env=dict(os.environ, PLEX_CACHE_REPO=d)).stdout
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "x")
+            self.assertIn("No releases", check())
+            git("tag", "v99.9.0")
+            git("tag", "v99.10.0")
+            self.assertIn("Update available: 99.10.0", check())
 
 
 class VersionTests(unittest.TestCase):
