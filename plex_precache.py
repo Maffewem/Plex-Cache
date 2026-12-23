@@ -37,8 +37,8 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-__version__ = "1.4.1"
-__released__ = "2026-10-23"
+__version__ = "1.4.2"
+__released__ = "2026-12-22"
 
 log = logging.getLogger("plex-precache")
 
@@ -165,28 +165,87 @@ def first_part(video: ET.Element) -> ET.Element | None:
     return video.find("./Media/Part")
 
 
-def parse_sessions(root: ET.Element) -> list[dict]:
-    """Active sessions with the file being played and how far in it is."""
-    out = []
-    # Films and TV are <Video>; music is <Track>.
-    for video in root.findall("./Video") + root.findall("./Track"):
-        part = first_part(video)
-        if part is None or not part.get("file"):
+def played_part(video: ET.Element) -> ET.Element | None:
+    """The part in use: Plex marks it `selected` when an item has several versions."""
+    media = video.find("./Media[@selected='1']")
+    if media is None:
+        media = video.find("./Media")
+    if media is None:
+        return None
+    part = media.find("./Part[@selected='1']")
+    return part if part is not None else media.find("./Part")
+
+
+def source_part(session: ET.Element, item: ET.Element) -> ET.Element | None:
+    """The library file behind `session`, given the item's own library entry.
+
+    A transcoding session can describe what is sent to the player rather than
+    the file, so match by id and fall back to the item's first version.
+    """
+    want = played_part(session)
+    if want is not None and want.get("id"):
+        for part in item.findall("./Media/Part"):
+            if part.get("id") == want.get("id"):
+                return part
+    ids = {m.get("id") for m in session.findall("./Media") if m.get("id")}
+    for media in item.findall("./Media"):
+        if media.get("id") in ids and media.find("./Part") is not None:
+            return media.find("./Part")
+    return first_part(item)
+
+
+def parse_sessions(root: ET.Element, lookup=None) -> tuple[list[dict], list[dict]]:
+    """(sessions with the file being played, sessions skipped and why).
+
+    `lookup(rating_key)` returns an item's library entry. It's used when the
+    session itself doesn't name a file.
+    """
+    out, skipped = [], []
+    # Films and TV are <Video>; music is <Track>. Anything else gets a reason.
+    for video in root:
+        player = video.find("./Player")
+        title = video.get("grandparentTitle") or video.get("title") or "Untitled"
+        state = player.get("state") if player is not None else None
+        part, reason, level = played_part(video), None, "warn"
+        if video.tag not in ("Video", "Track"):
+            reason, level = f"Not a video or music ({video.tag.lower()}).", "info"
+        elif part is None or not part.get("file"):
+            key = video.get("ratingKey") or ""
+            if video.get("live") == "1":
+                reason, level = "Live TV: there's no file to cache ahead.", "info"
+            elif not key.isdigit():
+                reason, level = ("Not in your Plex library (a trailer or online stream, "
+                                 "for example), so there's no file here to cache."), "info"
+            else:
+                part = None
+                try:
+                    root_ = lookup(key) if lookup else None
+                    item = root_.find("./*[@ratingKey]") if root_ is not None else None
+                    part = source_part(video, item) if item is not None else None
+                    reason = "Plex didn't say which file this is."
+                except (OSError, http.client.HTTPException, ET.ParseError) as e:
+                    reason = f"Plex didn't say which file this is, and looking it up failed: {e}"
+                if part is not None and part.get("file"):
+                    reason = None
+        if reason:
+            skipped.append({"title": title, "state": state, "level": level, "reason": reason,
+                            "type": video.get("type"),
+                            "player": (player.get("title") or player.get("product") or "")
+                                      if player is not None else ""})
             continue
         out.append({
             "rating_key": video.get("ratingKey"),
             "type": video.get("type"),
             "show_key": video.get("grandparentRatingKey"),
-            "title": video.get("grandparentTitle") or video.get("title"),
+            "title": title,
             "file": part.get("file"),
             "size": int(part.get("size") or 0),
             "view_offset": int(video.get("viewOffset") or 0),
             "duration": int(video.get("duration") or part.get("duration") or 0),
-            "state": (video.find("./Player").get("state")
-                      if video.find("./Player") is not None else None),
+            "state": state,
             **_delivery(video),
         })
-    return out
+    return out, skipped
 
 
 def _num(value: str | None) -> float:
@@ -349,6 +408,9 @@ class Prefetcher:
         # One sample a minute for the last day, for the graphs.
         self.history: collections.deque = collections.deque(maxlen=HISTORY_POINTS)
         self.sessions: list[dict] = []
+        self.skipped: list[dict] = []  # playing, but nothing to pre-cache, and why
+        self.items: dict[str, ET.Element] = {}  # library entries looked up while playing
+        self.failed: dict[str, str] = {}  # path -> why its last read failed
         self.last_poll: tuple[float, str | None] = (0.0, None)
         self.warned: set[str] = set()
         self.n_workers = 0
@@ -496,11 +558,15 @@ class Prefetcher:
                 ok = True
             except OSError as e:
                 log.warning("read failed for %s: %s", job.path, e)
+                with self.cv:
+                    self.failed[job.path] = e.strerror or str(e)
             finally:
                 with self.cv:
                     if self.active.get(job.path) is job:
                         del self.active[job.path]
                     # Failed reads are retried on the next poll.
+                    if ok:
+                        self.failed.pop(job.path, None)
                     if ok and not self.stop.is_set():
                         now = time.time()
                         if job.end:
@@ -592,6 +658,7 @@ class Prefetcher:
             done = dict(self.done)
             tails = {p: o for p, (o, _t) in self.tails.items()}
         return {"jobs": rows, "done": done, "tails": tails, "poll_secs": self.last_poll_secs, "warned": sorted(self.warned),
+                "skipped": list(self.skipped), "failed": dict(self.failed),
                 "blocked": dict(self.blocked), "recent": list(self.recent), "sessions": self.sessions,
                 "last_poll": polled, "poll_error": err, "history": list(self.history)}
 
@@ -675,7 +742,22 @@ class Prefetcher:
 
 def poll_once(plex: Plex, cfg: Config, pf: Prefetcher) -> None:
     pf.refresh_blocked()
-    sessions = parse_sessions(plex.get("/status/sessions"))
+    def lookup(key: str) -> ET.Element:
+        if key not in pf.items:
+            pf.items[key] = plex.get(f"/library/metadata/{key}")
+        return pf.items[key]
+
+    root = plex.get("/status/sessions")
+    playing = {v.get("ratingKey") for v in root}
+    pf.items = {k: v for k, v in pf.items.items() if k in playing}
+    sessions, skipped = parse_sessions(root, lookup)
+    for x in skipped:
+        if (x["title"], x["reason"]) not in {(o["title"], o["reason"]) for o in pf.skipped}:
+            log.info("not pre-caching %s: %s", x["title"], x["reason"])
+    pf.skipped = skipped
+    paths = {cfg.local_path(s["file"]) for s in sessions}
+    with pf.cv:
+        pf.failed = {k: v for k, v in pf.failed.items() if k in paths}
     for s in sessions:
         s["path"] = cfg.local_path(s["file"])
         s["size"] = s["size"] or _size_or_zero(s["path"])
@@ -690,7 +772,7 @@ def poll_once(plex: Plex, cfg: Config, pf: Prefetcher) -> None:
         if s["type"] == "episode" and s["show_key"] and cfg.next_episodes > 0:
             try:
                 leaves = plex.get(f"/library/metadata/{s['show_key']}/allLeaves")
-            except OSError as e:
+            except (OSError, http.client.HTTPException, ET.ParseError) as e:
                 log.warning("could not list episodes for %s: %s", s["title"], e)
                 continue
             for f in next_episode_files(leaves, s["rating_key"], cfg.next_episodes):
@@ -847,7 +929,7 @@ def status_data(cfg: Config, pf: Prefetcher) -> dict:
     data["poll_interval"] = cfg.poll_interval
     data["streams"] = [stream_health(s, data) for s in data["sessions"]]
     data["checks"] = system_checks(data)
-    levels = [x["level"] for x in data["streams"] + data["checks"]]
+    levels = [x["level"] for x in data["streams"] + data["skipped"] + data["checks"]]
     data["overall"] = max(levels, key=LEVELS.index) if levels else GOOD
     return data
 
@@ -956,8 +1038,11 @@ def stream_health(s: dict, d: dict, now: float | None = None) -> dict:
             level, msg = BAD, ("Not pre-cached: the media folder is a mount that can't cache "
                                "to disk, so this plays straight over the network (see Health).")
     elif path in d.get("warned", []):
-        level, msg = BAD, ("File isn't visible on this box, so it can't be cached. "
+        level, msg = BAD, (f"Can't find {path} on this box, so it can't be cached. "
                            "Check the mount and [path_map].")
+    elif path in d.get("failed", {}):
+        level, msg = BAD, (f"Reading the file failed ({d['failed'][path]}). "
+                           "It's retried at every check.")
     else:
         level, msg = INFO, "Just started; caching begins on the next check."
 
@@ -1142,7 +1227,13 @@ def render_status(d: dict, settings: str = "") -> str:
         f"{' · ' + _mbps(s['bitrate']) + ' video' if s['bitrate'] else ''}</div>"
         f"{bar(s['ahead_s'])}<p>{e(s['detail'])}</p>"
         f"{'<p class=muted>' + e(s['plex']) + '</p>' if s.get('plex') else ''}</div>"
-        for s in d["streams"]) or "<p class=muted>Nothing playing in Plex.</p>"
+        for s in d["streams"])
+    streams += "".join(
+        f"<div class='card {s['level']}'><div class=row><b>{e(s['title'])}</b>"
+        f"<span class='badge {s['level']}'>Not pre-cached</span></div><div class=muted>"
+        f"{e(' · '.join(x for x in (s['state'] or 'unknown', s['player']) if x))}</div>"
+        f"<p>{e(s['reason'])}</p></div>" for s in d.get("skipped", []))
+    streams = streams or "<p class=muted>Nothing playing in Plex.</p>"
     checks = "".join(
         f"<tr><td class=k>{e(x['title'])}</td><td>{badge(x['level'])}</td><td>{e(x['detail'])}</td></tr>"
         for x in d["checks"])
@@ -1161,8 +1252,10 @@ def render_status(d: dict, settings: str = "") -> str:
     limits = " · ".join(f"{k.replace('_', ' ').lower()}: {e(v)}" for k, v in m.items() if v)
     overall = d["overall"]
     verdict = VERDICT[overall]
-    if not d["streams"] and overall in (GOOD, INFO):
+    if not d["streams"] and not d.get("skipped") and overall in (GOOD, INFO):
         verdict = "Nothing playing right now, and everything looks healthy."
+    elif not d["streams"] and overall in (GOOD, INFO):
+        verdict = "What's playing doesn't need pre-caching, and everything looks healthy."
     return f"""<!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Plex-Cache</title>
 <link rel=icon href="{FAVICON}"><script>try{{var t=localStorage.getItem('plexcache-theme');
@@ -1220,7 +1313,7 @@ title="Pause or resume live updates"><span class=dot></span><b id=livetext>Live<
 {('of ' + e(m['CACHE_MAX_SIZE'])) if m.get('CACHE_MAX_SIZE') else ''}</span></div>
 <div><b>{_gb(disk.get('free'))}</b><span class=muted>free on cache disk</span></div>
 <div><b>{_gb(d.get('mem_available'))}</b><span class=muted>RAM available</span></div>
-<div><b>{len(d['sessions'])}</b><span class=muted>playing in Plex</span></div></div>
+<div><b>{len(d['sessions']) + len(d.get('skipped', []))}</b><span class=muted>playing in Plex</span></div></div>
 <h2>Streams</h2>{streams}
 <h2>Last 24 hours</h2>{render_history(d.get("history") or [])}
 <h2>Health</h2><div class=scroll><table>{checks}</table></div>
