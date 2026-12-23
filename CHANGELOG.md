@@ -12,7 +12,7 @@ The version is shown on the status page (`/plexcache/`) and by
 - Health folds into one line when every check passes. The mount details line moved to Settings, Cache.
 - Hover over, or tap, the 24-hour graphs to read the time and value.
 
-## 1.4.3 (22 Dec 2026)
+## 1.4.3 (23 Dec 2026)
 
 - Updates now install published releases (version tags such as `v1.4.3`) instead of whatever is newest on `main`.
 - A media server that isn't in `known_hosts` has to be confirmed before Plex-Cache connects to it. The status page shows its fingerprints with a box to tick; `plex-cache-switch` prints them and takes `--trust-host`. Existing mounts keep working, and Health says if the server's identity isn't being checked.
