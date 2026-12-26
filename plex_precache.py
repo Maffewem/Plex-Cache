@@ -1648,8 +1648,9 @@ def render_cache(d: dict, contents: dict | None, form: str) -> str:
             for f, x in sorted(files, key=lambda fx: fx[1].get("ep", "") + fx[0]["path"]):
                 name = " · ".join(v for v in (x.get("ep"), x.get("sub")) if v) or os.path.basename(f["path"])
                 full = f["size"] and f["stored"] >= f["size"] * 0.97
+                play_tag = " <span class='tag play'>playing</span>" if f["path"] in playing else ""
                 rows += (f"<tr><td>{e(name)}{' <span class=tag>full</span>' if full else ''}"
-                         f"{' <span class=\'tag play\'>playing</span>' if f['path'] in playing else ''}</td>"
+                         f"{play_tag}</td>"
                          f"<td>{_sz(f['stored'])}</td><td>{_ago(f['used'], now)}</td>"
                          f"<td class=actions>{remove_btn([f['path']], 'Remove', why_not([f['path']]))}</td></tr>")
             rows = f"<div class=scroll><table class=sub>{rows}</table></div>"

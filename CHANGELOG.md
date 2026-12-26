@@ -5,6 +5,7 @@ The version is shown on the status page (`/plexcache/`) and by
 
 ## 1.5.1 (26 Dec 2026)
 
+- Fixed: 1.5.0 didn't start on Python older than 3.12 (Ubuntu 22.04 has 3.10), so the status page gave a 502. The installer and Update now also check that a new version runs on this server's Python before installing it.
 - The mount now recovers by itself when rclone stopped without unmounting, for example after the media server restarts. Before, every retry failed with "directory already mounted" and the mount stayed down until it was cleared by hand.
 - Health shows a **Media mount** check: whether the media folder is mounted and answering, a dead mount, or the mount service failing or retrying (with how many times). When the mount is down, a **Restart mount** button sits right beside it.
 - Fixed: running the installer or an update while the mount was dead stopped part-way.

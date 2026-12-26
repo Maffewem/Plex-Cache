@@ -59,6 +59,13 @@ fi
 [ -z "$SSH_KEY" ] || [ -f "$SSH_KEY" ] || { echo "--ssh-key $SSH_KEY not found" >&2; exit 1; }
 [ "$REPLACE_SSHFS" -eq 0 ] || WITH_MOUNT=1
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
+# The service runs /usr/bin/python3, which may be older than the one this was
+# written on. Refuse before touching anything if it can't parse the code.
+PY=/usr/bin/python3; [ -x "$PY" ] || PY="$(command -v python3)"
+if ! "$PY" -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' plex_precache.py; then
+  echo "This version of Plex-Cache doesn't run on $("$PY" --version 2>&1); nothing was changed." >&2
+  exit 1
+fi
 
 if [ -z "$RUN_USER" ]; then
   # Swizzin records its master user here.
