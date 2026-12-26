@@ -1238,8 +1238,9 @@ class LibrarySearchTests(unittest.TestCase):
                 return ET.fromstring('<MediaContainer><Directory ratingKey="5" type="show" '
                                      'title="Show"/></MediaContainer>')
             if path == "/library/metadata/5/allLeaves":
+                WATCHED = ' viewCount="1"'
                 eps = "".join(f'<Video type="episode" title="E{i}" grandparentTitle="Show" '
-                              f'parentIndex="1" index="{i}"{" viewCount=\"1\"" if i == 1 else ""}>'
+                              f'parentIndex="1" index="{i}"{WATCHED if i == 1 else ""}>'
                               f'<Media><Part file="/m/Show/S01E0{i}.mkv" size="100"/></Media></Video>'
                               for i in range(1, 5))
                 return ET.fromstring(f"<MediaContainer>{eps}</MediaContainer>")
@@ -1320,6 +1321,55 @@ class MountHealthTests(unittest.TestCase):
             pre = re.search(r"^ExecStartPre=\+(.*)$", f.read(), re.M).group(1)
         self.assertIn("grep -qx fuse.rclone", pre)
         self.assertTrue(pre.rstrip().endswith("exit 0'"))
+
+
+QUOTE = re.compile(r"""[a-zA-Z]*('''|\"\"\"|'|")""")
+
+
+class OldPythonTests(unittest.TestCase):
+    """The service runs the system python3 (3.10 on Swizzin's Ubuntu 22.04), so the code
+    must parse there. Python 3.12+ accepts f-strings that older ones reject."""
+    ROOT = os.path.join(os.path.dirname(__file__), "..")
+    FILES = ("plex_precache.py", "tests/test_plex_precache.py", "swizzin/plexcache_profile.py")
+
+    def test_fstrings_parse_before_312(self):
+        import tokenize
+        if not hasattr(tokenize, "FSTRING_START"):
+            self.skipTest("this Python's own parser already enforces the old rules")
+        problems = []
+        for name in self.FILES:
+            with open(os.path.join(self.ROOT, name)) as f:
+                toks = list(tokenize.generate_tokens(f.readline))
+            stack = []  # [quote, brace depth] for each open f-string
+            for t in toks:
+                in_expr = bool(stack) and stack[-1][1] > 0
+                if in_expr and t.type in (tokenize.STRING, tokenize.FSTRING_START):
+                    q = QUOTE.match(t.string).group(1)
+                    if "\\" in t.string or any(q == x[0] for x in stack):
+                        problems.append(f"{name}:{t.start[0]}")
+                elif in_expr and t.type == tokenize.COMMENT:
+                    problems.append(f"{name}:{t.start[0]}")
+                if t.type == tokenize.FSTRING_START:
+                    stack.append([QUOTE.match(t.string).group(1), 0])
+                elif t.type == tokenize.FSTRING_END:
+                    stack.pop()
+                elif stack and t.type == tokenize.OP and t.string == "{":
+                    stack[-1][1] += 1
+                elif stack and t.type == tokenize.OP and t.string == "}":
+                    stack[-1][1] -= 1
+        self.assertEqual(problems, [], "f-string expressions that Python < 3.12 can't parse")
+
+    def test_compiles_on_older_pythons_found(self):
+        import shutil
+        found = [p for p in (shutil.which(f"python3.{v}") for v in range(8, 12)) if p]
+        if not found:
+            self.skipTest("no Python older than 3.12 installed")
+        for py in found:
+            for name in self.FILES:
+                out = subprocess.run([py, "-c", "import sys; compile(open(sys.argv[1]).read(), "
+                                      "sys.argv[1], 'exec')", os.path.join(self.ROOT, name)],
+                                     capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, f"{py} {name}: {out.stderr}")
 
 
 class VersionTests(unittest.TestCase):
