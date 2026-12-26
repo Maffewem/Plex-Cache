@@ -9,6 +9,10 @@ Type=notify
 User=@USER@
 Group=@USER@
 EnvironmentFile=/etc/plex-precache/rclone-mount.env
+# A leftover rclone mount (rclone died without unmounting, e.g. after the media
+# server restarted) makes every new mount fail with "directory already mounted".
+# Clear it first, as root ("+"). Only rclone mounts are touched, never SSHFS.
+ExecStartPre=+/bin/sh -c 'if findmnt -n -o FSTYPE --mountpoint "$MOUNTPOINT" 2>/dev/null | grep -qx fuse.rclone; then echo "Clearing a leftover rclone mount at $MOUNTPOINT"; umount -l "$MOUNTPOINT" 2>/dev/null || fusermount -uz "$MOUNTPOINT" 2>/dev/null || fusermount3 -uz "$MOUNTPOINT" 2>/dev/null; fi; exit 0'
 ExecStart=@RCLONE@ mount ${REMOTE} ${MOUNTPOINT} \
   --config ${RCLONE_CONFIG} \
   --allow-other \

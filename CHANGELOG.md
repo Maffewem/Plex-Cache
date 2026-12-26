@@ -3,6 +3,12 @@
 The version is shown on the status page (`/plexcache/`) and by
 `python3 /opt/plex-precache/plex_precache.py --version`.
 
+## 1.5.1 (26 Dec 2026)
+
+- The mount now recovers by itself when rclone stopped without unmounting, for example after the media server restarts. Before, every retry failed with "directory already mounted" and the mount stayed down until it was cleared by hand.
+- Health shows a **Media mount** check: whether the media folder is mounted and answering, a dead mount, or the mount service failing or retrying (with how many times). When the mount is down, a **Restart mount** button sits right beside it.
+- Fixed: running the installer or an update while the mount was dead stopped part-way.
+
 ## 1.5.0 (23 Dec 2026)
 
 - **In the cache**: a new list on the Status tab of what's stored, grouped by show or film with sizes and when each was last used, with a filter, sorting and **Remove**. Removing restarts the mount for a few seconds, so it waits until nothing is playing.

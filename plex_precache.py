@@ -24,6 +24,7 @@ import io
 import itertools
 import json
 import logging
+import errno
 import math
 import os
 import re
@@ -40,7 +41,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 __released__ = "2026-12-23"
 
 log = logging.getLogger("plex-precache")
@@ -1012,6 +1013,60 @@ def mount_info(path: str, mounts_text: str | None = None) -> tuple[str, str, str
     return best
 
 
+_probes: dict = {}
+
+
+def _probe(path: str, timeout: float = 3.0) -> str:
+    """"ok", "dead" (the FUSE process is gone) or "slow", without hanging the caller."""
+    stuck = _probes.get(path)
+    if stuck and stuck.is_alive():
+        return "slow"  # the last check is still waiting; don't pile up more threads
+    out = ["slow"]
+
+    def run() -> None:
+        try:
+            os.stat(path)
+            out[0] = "ok"
+        except OSError as err:
+            out[0] = "dead" if err.errno in (errno.ENOTCONN, errno.EIO) else "ok"
+    t = threading.Thread(target=run, daemon=True)
+    _probes[path] = t
+    t.start()
+    t.join(timeout)
+    return out[0]
+
+
+def mount_service_state(unit: str = "plex-cache-mount") -> dict:
+    """ActiveState and restart count from systemd; empty if systemctl can't say."""
+    try:
+        res = subprocess.run(["systemctl", "show", unit, "-p", "ActiveState,NRestarts,LoadState"],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    info = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+    if info.get("LoadState") != "loaded":
+        return {}
+    return {"active": info.get("ActiveState", ""),
+            "restarts": int(info["NRestarts"]) if info.get("NRestarts", "").isdigit() else 0}
+
+
+def mount_health(mountpoint: str, mounts_text: str | None = None,
+                 probe=_probe, service=mount_service_state) -> dict | None:
+    """Is the cached mount at `mountpoint` up and answering? None when there's no mount to check."""
+    if not mountpoint:
+        return None
+    mountpoint = os.path.abspath(mountpoint)
+    mnt, fstype, _ = mount_info(mountpoint, mounts_text)
+    if mnt == mountpoint and fstype != "fuse.rclone":
+        return None  # SSHFS or a local disk; the blocked-mount check covers those
+    svc = service()
+    if mnt != mountpoint:
+        state = "missing"
+    else:
+        state = probe(mountpoint)
+    return {"mountpoint": mountpoint, "state": state, **svc}
+
+
 def caches_to_disk(fstype: str, opts: str) -> bool:
     return fstype in DISK_CACHING_FSTYPES or (
         fstype in FSCACHE_FSTYPES and "fsc" in opts.split(","))
@@ -1127,6 +1182,7 @@ def status_data(cfg: Config, pf: Prefetcher) -> dict:
     if sftp and not sftp["parser"][SFTP_SECTION].get("known_hosts_file"):
         data["host_unchecked"] = sftp["host"]
     data["poll_interval"] = cfg.poll_interval
+    data["mount_health"] = mount_health(env.get("MOUNTPOINT") or "")
     data["streams"] = [stream_health(s, data) for s in data["sessions"]]
     data["checks"] = system_checks(data)
     levels = [x["level"] for x in data["streams"] + data["skipped"] + data["checks"]]
@@ -1288,6 +1344,36 @@ def system_checks(d: dict) -> list[dict]:
         checks.append({"level": BAD, "title": "Media mount", "detail":
             f"{mnt} is {fstype}, which can't keep a disk cache. Pre-caching is paused there "
             f"because it would only compete with Plex for the same link.{hint}"})
+
+    mh = d.get("mount_health")
+    if mh:
+        at = mh["mountpoint"]
+        tries = (f" The mount service has retried {mh['restarts']} times."
+                 if mh.get("restarts", 0) > 1 else "")
+        fix = " Restart the mount; if that doesn't help, see journalctl -u plex-cache-mount."
+        if mh["state"] == "dead":
+            checks.append({"level": BAD, "title": "Media mount", "action": "restart-mount", "detail":
+                f"{at} is a dead mount (\"transport endpoint is not connected\"), so Plex can't "
+                f"read any media. This happens when rclone stops without unmounting, such as "
+                f"after the media server restarts.{tries}{fix}"})
+        elif mh["state"] == "missing":
+            if mh.get("active") in ("activating", "deactivating"):
+                why = "The mount service is still starting or retrying."
+            elif mh.get("active") == "failed":
+                why = "The mount service has failed."
+            elif mh.get("active") == "inactive":
+                why = "The mount service is stopped."
+            else:
+                why = "Nothing is mounted there."
+            checks.append({"level": BAD, "title": "Media mount", "action": "restart-mount", "detail":
+                f"{at} isn't mounted, so Plex sees an empty folder. {why}{tries}{fix}"})
+        elif mh["state"] == "slow":
+            checks.append({"level": WARN, "title": "Media mount", "detail":
+                f"{at} is mounted but took more than 3 seconds to answer. The media server "
+                "may be unreachable or the link very busy."})
+        else:
+            checks.append({"level": GOOD, "title": "Media mount",
+                           "detail": f"{at} is mounted and answering."})
 
     if d.get("host_unchecked"):
         checks.append({"level": INFO, "title": "Media server", "detail":
@@ -1627,8 +1713,14 @@ def render_status(d: dict, settings: str = "", token: str = "",
         f"{e(' · '.join(x for x in (s['player'], s['state'] or 'unknown') if x))}</div>"
         f"<p>{e(s['reason'])}</p></div></div></div>" for s in d.get("skipped", []))
     streams = streams or "<p class=muted>Nothing playing in Plex.</p>"
+    def check_action(x: dict) -> str:
+        if x.get("action") != "restart-mount":
+            return ""
+        return (f" <form method=post action=health/restart-mount class=inline>{form}"
+                "<button>Restart mount</button></form>")
     checks = "".join(
-        f"<tr><td class=k>{e(x['title'])}</td><td>{badge(x['level'])}</td><td>{e(x['detail'])}</td></tr>"
+        f"<tr><td class=k>{e(x['title'])}</td><td>{badge(x['level'])}</td>"
+        f"<td>{e(x['detail'])}{check_action(x)}</td></tr>"
         for x in d["checks"])
     checks = f"<div class=scroll><table>{checks}</table></div>"
     if d["checks"] and all(x["level"] in (GOOD, INFO) for x in d["checks"]):
@@ -1757,7 +1849,7 @@ title="Pause or resume live updates"><span class=dot></span><b id=livetext>Live<
 <div><b>{_gb(disk.get('free'))}</b><span class=muted>free on cache disk</span></div>
 <div><b>{_gb(d.get('mem_available'))}</b><span class=muted>RAM available</span></div>
 <div><b>{len(d['sessions']) + len(d.get('skipped', []))}</b><span class=muted>playing in Plex</span></div></div>
-<h2>Health</h2>{checks}
+<h2 id=status-health>Health</h2>{checks}
 <h2>Streams</h2>{streams}
 <h2>Last 24 hours</h2>{render_history(d.get("history") or [])}
 <h2 id=status-jobs>Caching now</h2>{jobs_bar}<div class=scroll><table class=t2><tr><th>Title</th><th>Why</th>
@@ -3360,6 +3452,7 @@ cursor:pointer;margin:0!important;padding:0}.notice.good{background:var(--good)}
 # Where the page lands after each form, when JavaScript can't restore the scroll position.
 PANEL_FOR_ACTION = {
     "settings/prefetch": "s-prefetch", "settings/mount": "s-mount", "restart-mount": "s-mount",
+    "health/restart-mount": "status-health",
     "settings/connection": "s-conn", "settings/recommended": "s-rec", "warm": "s-warm",
     "precache/library": "s-warm", "job/cancel": "status-jobs", "job/first": "status-jobs",
     "jobs/pause": "status-jobs", "jobs/cancel-waiting": "status-jobs", "cache/remove": "status-cache",

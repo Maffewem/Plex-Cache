@@ -1276,6 +1276,52 @@ class GraphHoverTests(unittest.TestCase):
         self.assertIn("2.0", re.search(r"data-v='([^']*)'", out).group(1))
 
 
+class MountHealthTests(unittest.TestCase):
+    MOUNTS = "plexcache-sftp:/data /SB fuse.rclone rw,nosuid 0 0\n/dev/sda1 / ext4 rw 0 0\n"
+
+    def check(self, mounts, probe="ok", svc=None):
+        mh = pp.mount_health("/SB", mounts, probe=lambda p: probe,
+                             service=lambda: svc or {"active": "active", "restarts": 0})
+        data = {"cache": {"mount": {}, "disk": None, "used": None, "min_free": 0},
+                "mount_health": mh, "jobs": [], "recent": [], "sessions": []}
+        return [x for x in pp.system_checks(data) if x["title"] == "Media mount"]
+
+    def test_up(self):
+        self.assertEqual(self.check(self.MOUNTS)[0]["level"], pp.GOOD)
+
+    def test_dead_mount_is_bad_with_restart_button(self):
+        x = self.check(self.MOUNTS, "dead", {"active": "activating", "restarts": 1124})[0]
+        self.assertEqual(x["level"], pp.BAD)
+        self.assertIn("dead mount", x["detail"])
+        self.assertIn("retried 1124 times", x["detail"])
+        with tempfile.TemporaryDirectory() as d:
+            cfg = pp.Config(None)
+            cfg.cache_dir = d
+            cfg.mount_env = os.path.join(d, "env")
+            with open(cfg.mount_env, "w") as f:
+                f.write("MOUNTPOINT=/SB\n")
+            with mock.patch.object(pp, "mount_health", return_value={
+                    "mountpoint": "/SB", "state": "dead", "active": "activating", "restarts": 9}):
+                page = pp.render_status(pp.status_data(cfg, pp.Prefetcher(cfg)), token="t")
+        self.assertIn("action=health/restart-mount", page)
+
+    def test_not_mounted_says_service_failed(self):
+        x = self.check("/dev/sda1 / ext4 rw 0 0\n", svc={"active": "failed", "restarts": 3})[0]
+        self.assertEqual(x["level"], pp.BAD)
+        self.assertIn("isn't mounted", x["detail"])
+        self.assertIn("has failed", x["detail"])
+
+    def test_sshfs_left_to_blocked_check(self):
+        self.assertEqual(self.check("h:/d /SB fuse.sshfs rw 0 0\n"), [])
+
+    def test_unit_clears_only_leftover_rclone_mounts(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "systemd", "plex-cache-mount.service")
+        with open(path) as f:
+            pre = re.search(r"^ExecStartPre=\+(.*)$", f.read(), re.M).group(1)
+        self.assertIn("grep -qx fuse.rclone", pre)
+        self.assertTrue(pre.rstrip().endswith("exit 0'"))
+
+
 class VersionTests(unittest.TestCase):
     def test_changelog_matches_version(self):
         path = os.path.join(os.path.dirname(__file__), "..", "CHANGELOG.md")

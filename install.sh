@@ -161,7 +161,9 @@ safe_dir() {  # path -> ok when it isn't a system folder
   # Only create it; never take over a folder that already exists.
   [ -d "$CACHE_DIR" ] || install -d -o "$RUN_USER" -g "$RUN_USER" "$CACHE_DIR"
   # Never chown an existing mountpoint: it may be the live SSHFS mount.
-  [ -d "$MOUNTPOINT" ] || install -d -o "$RUN_USER" -g "$RUN_USER" "$MOUNTPOINT"
+  # A dead mount there fails -d, so ask findmnt before creating it.
+  [ -d "$MOUNTPOINT" ] || findmnt -n --mountpoint "$MOUNTPOINT" >/dev/null 2>&1 \
+    || install -d -o "$RUN_USER" -g "$RUN_USER" "$MOUNTPOINT"
   grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo user_allow_other >> /etc/fuse.conf
   sed -e "s/@USER@/$RUN_USER/g" -e "s|@RCLONE@|$(command -v rclone)|" systemd/plex-cache-mount.service \
     > /etc/systemd/system/plex-cache-mount.service
