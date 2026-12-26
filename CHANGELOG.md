@@ -3,6 +3,10 @@
 The version is shown on the status page (`/plexcache/`) and by
 `python3 /opt/plex-precache/plex_precache.py --version`.
 
+## 1.5.2 (26 Dec 2026)
+
+- Fixed: the Plex-Cache tile on the Swizzin panel showed no icon, because the image was copied to a folder the panel doesn't serve.
+
 ## 1.5.1 (26 Dec 2026)
 
 - Fixed: 1.5.0 didn't start on Python older than 3.12 (Ubuntu 22.04 has 3.10), so the status page gave a 502. The installer and Update now also check that a new version runs on this server's Python before installing it.

@@ -259,9 +259,10 @@ if [ -f /install/.panel.lock ] && [ -d /opt/swizzin/core ]; then
     cat swizzin/plexcache_profile.py >> "$PROFILES"
   fi
   sed -i '/# BEGIN plex-cache/,/# END plex-cache/s/img = "plex"$/img = "plexcache"/' "$PROFILES"
-  if [ -d /opt/swizzin/core/static/img/apps ]; then
-    install -m 644 swizzin/plexcache.png /opt/swizzin/core/static/img/apps/plexcache.png
-  fi
+  # The panel serves /static from /opt/swizzin/static (older notes said core/static).
+  for d in /opt/swizzin/static/img/apps /opt/swizzin/core/static/img/apps; do
+    if [ -d "$d" ]; then install -m 644 swizzin/plexcache.png "$d/plexcache.png"; fi
+  done
   chown swizzin: "$PROFILES" 2>/dev/null || true
   touch /install/.plexcache.lock
   systemctl restart panel 2>/dev/null || true
