@@ -41,8 +41,8 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-__version__ = "1.5.2"
-__released__ = "2026-12-23"
+__version__ = "1.6.0"
+__released__ = "2026-12-28"
 
 log = logging.getLogger("plex-precache")
 
@@ -61,6 +61,7 @@ DEFAULTS = {
     "seek_margin_mb": "64",
     "cache_dir": "/var/cache/plex-cache",
     "min_free_gb": "10",
+    "partial_min_mb": "1024",
     "status_bind": "127.0.0.1",
     "status_port": "8789",
     "status_key_file": "/etc/plex-precache/status.key",
@@ -85,6 +86,11 @@ DISMISS_S = 6 * 3600
 META_KEEP = 3000  # titles remembered across restarts
 
 MB = 1024 * 1024
+# When only the start of a file fits, its last few MB are read too: MP4s can keep
+# their index there, and Matroska its seek table, which players read first.
+INDEX_TAIL = 16 * MB
+# How often a running download checks that the disk is still above the floor.
+SPACE_CHECK_S = 5
 
 # Graph on the status page: a point a minute for 24 hours.
 HISTORY_STEP = 60
@@ -133,6 +139,7 @@ class Config:
         self.seek_margin = s.getint("seek_margin_mb") * MB
         self.cache_dir = s.get("cache_dir")
         self.min_free = int(s.getfloat("min_free_gb") * 1024 * MB)
+        self.partial_min = s.getint("partial_min_mb") * MB
         self.status_bind = s.get("status_bind")
         self.status_port = s.getint("status_port")
         self.status_key = read_status_key(s.get("status_key_file"))
@@ -427,6 +434,9 @@ class Job:
         self.started_at: float | None = None
         self.rate = 0.0  # smoothed read speed, bytes/s
         self.limit = 0.0  # bytes/s cap while nobody is watching; 0 = none
+        # Only the start fits in the cache: `end` was cut to what fits.
+        self.partial = False
+        self.waiting_space = False  # paused because the disk is at its floor
         self.lock = threading.Lock()
 
     def jump_to(self, offset: int) -> None:
@@ -437,17 +447,36 @@ class Job:
 
 
 def read_through(job: Job, block: int, stop: threading.Event,
-                 hold: threading.Event | None = None) -> int:
+                 hold: threading.Event | None = None, low_disk=None) -> int:
     """Read `job.path` from `job.pos` to `job.end` and discard the data.
 
     The point is the side effect: the mount stores what we read in its cache.
+    `low_disk`, if given, is called every few seconds; while it returns True the
+    read waits, as rclone can't free space held by a file that is open.
     Returns bytes read.
     """
     total = 0
+    checked = 0.0
     with open(job.path, "rb", buffering=0) as f:
+        if job.partial and job.end is not None and job.size > job.end + INDEX_TAIL:
+            f.seek(job.size - INDEX_TAIL)
+            while not stop.is_set() and not job.cancelled:
+                data = f.read(block)
+                if not data:
+                    break
+                total += len(data)
         while not stop.is_set() and not job.cancelled:
             if hold is not None and hold.is_set():
                 stop.wait(1)  # paused on the status page
+                continue
+            if low_disk is not None and time.monotonic() - checked >= SPACE_CHECK_S:
+                checked = time.monotonic()
+                low = bool(low_disk())
+                if low and not job.waiting_space:
+                    log.info("waiting for disk space before reading more of %s", job.path)
+                job.waiting_space = low
+            if job.waiting_space:
+                stop.wait(1)
                 continue
             with job.lock:
                 pos = job.pos
@@ -540,9 +569,14 @@ class Prefetcher:
                 self.warned.add(path)
                 log.warning("not found locally (check [path_map]): %s", path)
             return False
-        if prio != PRIO_PLAYING and not self.has_room(path, start, end):
-            return False
+        partial = False
+        if prio != PRIO_PLAYING:
+            plan = self.plan_read(path, start, end)
+            if plan is None:
+                return False
+            end, partial = plan
         job = Job(path, start, end, prio, owner)
+        job.partial = partial
         with self.cv:
             if path in self.active:
                 self._promote(self.active[path], start, end, prio, owner)
@@ -551,7 +585,11 @@ class Prefetcher:
             job.seq = next(self.counter)
             heapq.heappush(self.queue, (prio, job.seq, job))
             self.cv.notify()
-        log.info("queued %s from %d MB (prio %d)", path, start // MB, prio)
+        if partial:
+            log.info("queued the first %d MB of %s (all that fits in the cache; the rest "
+                     "downloads as it plays)", (end - start) // MB, path)
+        else:
+            log.info("queued %s from %d MB (prio %d)", path, start // MB, prio)
         return True
 
     def pending_bytes(self) -> int:
@@ -571,6 +609,8 @@ class Prefetcher:
         with job.lock:
             if job.end is not None and (end is None or end > job.end):
                 job.end = end
+                if end is None:
+                    job.partial = False  # now playing: read it all
             if owner:
                 job.owner = owner
         if prio < job.prio:
@@ -662,23 +702,42 @@ class Prefetcher:
                         mnt, fstype)
         return mnt
 
-    def has_room(self, path: str, start: int, end: int | None) -> bool:
-        """Whether caching this file would leave `min_free_gb` on the cache disk.
+    def plan_read(self, path: str, start: int, end: int | None
+                  ) -> tuple[int | None, bool] | None:
+        """How much of this file to read: (end, only part fits), or None to skip it.
 
-        Only applied to speculative reads (next episodes, On Deck); the file
-        that is playing is always read, as Plex will pull it into cache anyway.
+        Only applied to speculative reads (next episodes, On Deck, Pre-cache now);
+        the file that is playing is always read, as Plex will pull it into cache
+        anyway. A file that doesn't fit has its start cached, if at least
+        `partial_min_mb` fits, so it starts without buffering and the rest is
+        read as it plays.
         """
-        if not self.cfg.cache_dir or not os.path.isdir(self.cfg.cache_dir):
-            return True
         size = _size_or_zero(path)
         need = max(0, (size if end is None else min(end, size)) - start)
-        # Downloads already queued will use some of what's free now.
-        free = shutil.disk_usage(self.cfg.cache_dir).free - self.pending_bytes()
-        if free - need < self.cfg.min_free:
-            log.info("skipping %s: %d MB would leave less than %d MB free in %s",
-                     path, need // MB, self.cfg.min_free // MB, self.cfg.cache_dir)
+        room = cache_room(self.cfg, self)
+        if room is None or need <= room:
+            return end, False
+        # Keep room for the end of the file (its index), in whole read blocks.
+        head = (room - INDEX_TAIL) // self.cfg.read_block * self.cfg.read_block
+        if self.cfg.partial_min and head >= self.cfg.partial_min:
+            return start + head, True
+        log.info("skipping %s: %d MB won't fit, with %d MB left in the cache",
+                 path, need // MB, room // MB)
+        return None
+
+    def has_room(self, path: str, start: int, end: int | None) -> bool:
+        """Whether the whole of this range fits in the cache."""
+        plan = self.plan_read(path, start, end)
+        return plan is not None and not plan[1]
+
+    def low_disk(self) -> bool:
+        """Whether the cache disk is below the free-space floor."""
+        if not self.cfg.cache_dir or not os.path.isdir(self.cfg.cache_dir):
             return False
-        return True
+        try:
+            return shutil.disk_usage(self.cfg.cache_dir).free < self.cfg.min_free
+        except OSError:
+            return False
 
     def ensure_workers(self) -> None:
         """Start or retire worker threads to match cfg.workers (settable live)."""
@@ -705,7 +764,8 @@ class Prefetcher:
             started = job.started_at = time.time()
             ok = False
             try:
-                n = read_through(job, self.cfg.read_block, self.stop, self.hold)
+                n = read_through(job, self.cfg.read_block, self.stop, self.hold,
+                                 self.low_disk)
                 if job.cancelled:
                     continue  # finally still runs; not marked done, so it resumes if replayed
                 secs = max(time.time() - started, 0.001)
@@ -811,8 +871,12 @@ class Prefetcher:
                 "pos": pos,
                 "rate": job.rate,
                 "kind": job.kind,
-                "state": ("slowed, nobody watching" if job.limit else "reading")
+                "state": ("waiting for disk space" if job.waiting_space
+                          else "slowed, nobody watching" if job.limit else "reading")
                          if job.started_at else "queued",
+                "partial": job.partial,
+                "end": end,
+                "size": job.size,
                 "percent": round(100 * min(1.0, max(0, pos - job.start) / span)),
                 "mb_s": (round((pos - job.start) / MB / max(1, time.time() - job.started_at), 1)
                          if job.started_at else None),
@@ -1385,7 +1449,7 @@ def system_checks(d: dict) -> list[dict]:
         free, floor = disk["free"], c["min_free"]
         if free < floor:
             checks.append({"level": BAD, "title": "Disk space", "detail":
-                f"{_gb(free)} free, below the {_gb(floor)} floor. Next-episode caching is "
+                f"{_gb(free)} free, below the {_gb(floor)} floor. Pre-caching is "
                 "paused and rclone is evicting files. Free up space or run "
                 "plex-cache-resize --min-free with a lower value."})
         elif free < 2 * floor:
@@ -1751,8 +1815,12 @@ def render_status(d: dict, settings: str = "", token: str = "",
                         + (f"<br><span class=muted>{e(j['state'])}</span>" if j['state'] != "reading" else ""))
             left = ((_dur(j["eta_s"]) if j.get("eta_s") else "")
                     + (f"<br><span class=muted>{_mbps(j['rate'])}</span>" if j["rate"] else ""))
+        part = ""
+        if j.get("partial") and j.get("end") and j.get("size"):
+            part = (f"<br><span class=muted title='Only this much fits in the cache. The rest "
+                    f"downloads as it plays.'>first {_gb(j['end'])} of {_gb(j['size'])}</span>")
         return (f"<tr><td><div class=ttl>{poster_html(lab, True)}{title_html(lab)}</div></td>"
-                f"<td>{e(j['kind'])}{' · first' if j.get('first') else ''}</td><td>{progress}</td>"
+                f"<td>{e(j['kind'])}{' · first' if j.get('first') else ''}{part}</td><td>{progress}</td>"
                 f"<td>{left}</td><td class=actions>{acts}</td></tr>")
     rows = "".join(job_row(j) for j in d["jobs"]) or (
         "<tr><td colspan=5 class=muted>Nothing being cached right now</td></tr>")
@@ -2027,6 +2095,11 @@ PREFETCH_FIELDS = [
      "Warm the start of what you're likely to watch next."),
     ("on_deck_limit", "Continue Watching items", "int", 0, 50, ""),
     ("on_deck_head_mb", "MB from each Continue Watching item", "int", 0, 100000, ""),
+    ("partial_min_mb", "Cache the start of files too big for the cache, if at least (MB)",
+     "int", 0, 1000000,
+     "A film or episode that doesn't fit has as much of its start cached as there's room for, "
+     "so it plays without buffering; the rest downloads as it's watched. 0 skips files that "
+     "don't fit."),
     ("workers", "Downloads at once", "int", 1, 8,
      "1 on a slow link, so the playing file always comes first."),
     ("stop_after_minutes", "Stop downloading after nobody's watching for (min)", "int", 0, 240,
@@ -2611,6 +2684,7 @@ def getattr_current(cfg: Config, key: str):
         "next_episodes": cfg.next_episodes, "next_episode_head_mb": cfg.next_episode_head // MB,
         "on_deck": "true" if cfg.on_deck else "", "on_deck_limit": cfg.on_deck_limit,
         "on_deck_head_mb": cfg.on_deck_head // MB, "workers": cfg.workers,
+        "partial_min_mb": cfg.partial_min // MB,
         "poll_interval": int(cfg.poll_interval), "remember_hours": int(cfg.remember / 3600),
         "stop_after_minutes": int(cfg.stop_after / 60),
         "taper_mb_s": int(cfg.taper / MB),
@@ -2926,21 +3000,34 @@ def process_removals(cfg: Config, pf: "Prefetcher") -> str | None:
 
 
 def queue_files(cfg: Config, pf: "Prefetcher", files: list[str], what: str) -> str:
-    """Queue files for pre-caching, stopping before the cache would overflow."""
-    cap = parse_size(read_env_file(cfg.mount_env).get("CACHE_MAX_SIZE"))
+    """Queue files for pre-caching, stopping before the cache would overflow.
+
+    The first file that doesn't fit has its start cached, if enough of it fits.
+    """
     queued = 0
     for i, f in enumerate(files):
         with pf.cv:
             known = f in pf.done or f in pf.active
-        if not known and ((cap and pf.pending_bytes() + _size_or_zero(f) > cap)
-                          or not pf.has_room(f, 0, None)):
+        plan = None if known else pf.plan_read(f, 0, None)
+        if not known and plan is None:
             left = len(files) - i
             if not queued:
                 raise SettingsError(f"There isn't room in the cache for {os.path.basename(f)}, so "
                                     "nothing was queued.")
             return (f"Queued {queued} file(s) from {what} for pre-caching. The other {left} "
                     "won't fit in the cache alongside them.")
-        queued += pf.submit(f, prio=PRIO_MANUAL)
+        if not pf.submit(f, prio=PRIO_MANUAL):
+            continue
+        queued += 1
+        if plan and plan[1]:
+            left = len(files) - i - 1
+            part = (f"Only the first {_gb(plan[0])} of {os.path.basename(f)} "
+                    f"({_gb(_size_or_zero(f))}) fits, so that's cached now and the rest "
+                    "downloads as it plays.")
+            if queued == 1 and not left:
+                return part
+            return (f"Queued {queued} file(s) from {what} for pre-caching. {part}"
+                    + (f" The other {left} won't fit." if left else ""))
     if not queued:
         return "Nothing to queue: those files are already cached, or can't be."
     return f"Queued {queued} file(s) from {what} for pre-caching."
@@ -3050,7 +3137,8 @@ def library_options(cfg: Config, pf: "Prefetcher", plex: Plex, key: str) -> dict
     cached = sum(1 for x in items if cfg.local_path(played_part(x[0]).get("file")) in done)
     room = cache_room(cfg, pf)
     return {"title": title, "choices": choices, "cached": cached,
-            "room": _gb(room) if room is not None else None, "room_bytes": room}
+            "room": _gb(room) if room is not None else None, "room_bytes": room,
+            "partial_min": cfg.partial_min}
 
 
 def precache_library(cfg: Config, pf: "Prefetcher", plex: Plex, key: str, choice: str) -> str:
@@ -3385,7 +3473,9 @@ UI_JS = r"""
           var show = function () {
             var fits = d.room_bytes === null || c.bytes <= d.room_bytes;
             line.textContent = [c.label, c.count + (c.count === 1 ? " file" : " files"), "about " + c.size,
-              d.room === null ? "" : fits ? "fits (" + d.room + " free in the cache)" : "more than the " + d.room + " free in the cache"].filter(Boolean).join(" · ");
+              d.room === null ? "" : fits ? "fits (" + d.room + " free in the cache)"
+                : c.count === 1 && d.partial_min && d.room_bytes >= d.partial_min ? "more than the " + d.room + " free: that much of the start is cached now, the rest as it plays"
+                : "more than the " + d.room + " free in the cache"].filter(Boolean).join(" · ");
             go.textContent = c.value === "all" && c.count === 1 ? "Pre-cache it" : "Pre-cache " + c.count + (c.count === 1 ? " file" : " files");
           };
           r.addEventListener("change", show); if (n === 0) show();

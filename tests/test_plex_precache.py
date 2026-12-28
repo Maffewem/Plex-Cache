@@ -104,6 +104,21 @@ class ReadTests(unittest.TestCase):
         job = pp.Job(self.path, 0, 3_000, 0)
         self.assertEqual(pp.read_through(job, 1_024, threading.Event()), 3_000)
 
+    def test_partial_read_also_reads_the_index_at_the_end(self):
+        job = pp.Job(self.path, 0, 3_000, 0)
+        job.partial = True
+        with mock.patch.object(pp, "INDEX_TAIL", 1_000):
+            self.assertEqual(pp.read_through(job, 512, threading.Event()), 4_000)
+
+    def test_read_waits_while_the_disk_is_at_its_floor(self):
+        job = pp.Job(self.path, 0, None, 0)
+        answers = iter([True, True, False])
+        with mock.patch.object(pp, "SPACE_CHECK_S", 0):
+            n = pp.read_through(job, 5_000, threading.Event(),
+                                low_disk=lambda: next(answers, False))
+        self.assertEqual(n, 10_000)
+        self.assertFalse(job.waiting_space)
+
     def test_warm_directory_and_dedup(self):
         cfg = pp.Config(None)
         pf = pp.Prefetcher(cfg)
@@ -258,7 +273,8 @@ class SettingsTests(unittest.TestCase):
     def test_validation_rejects_bad_and_injected_values(self):
         good = {"next_episodes": "2", "next_episode_head_mb": "0", "on_deck_limit": "5",
                 "on_deck_head_mb": "512", "workers": "2", "poll_interval": "10",
-                "remember_hours": "12", "stop_after_minutes": "10", "taper_mb_s": "5"}
+                "remember_hours": "12", "stop_after_minutes": "10", "taper_mb_s": "5",
+                "partial_min_mb": "1024"}
         self.assertEqual(pp.validate_prefetch(good)["on_deck"], "false")
         with self.assertRaises(pp.SettingsError):
             pp.validate_prefetch(dict(good, workers="0"))
@@ -629,6 +645,42 @@ class RcloneSettingsTests(unittest.TestCase):
         with mock.patch.object(pp.shutil, "disk_usage", return_value=usage):
             self.assertTrue(pf.submit(paths[0], prio=pp.PRIO_NEXT))
             self.assertFalse(pf.submit(paths[1], prio=pp.PRIO_NEXT))
+
+    def test_caches_the_start_of_a_file_too_big_for_the_cache(self):
+        path = os.path.join(self.mnt, "film.mkv")
+        with open(path, "wb") as f:
+            f.truncate(4000 * pp.MB)
+        self.cfg.min_free = 10 * pp.MB
+        self.cfg.partial_min = 1024 * pp.MB
+        pf = pp.Prefetcher(self.cfg)
+        usage = mock.Mock(free=2510 * pp.MB)  # 2500 MB above the floor
+        with mock.patch.object(pp.shutil, "disk_usage", return_value=usage):
+            self.assertEqual(pf.plan_read(path, 0, None), (2480 * pp.MB, True))
+            self.assertFalse(pf.has_room(path, 0, None))
+            msg = pp.queue_files(self.cfg, pf, [path], "Film")
+        self.assertIn("Only the first 2.4 GB of film.mkv (3.9 GB) fits", msg)
+        job = pf.active[path]
+        self.assertEqual((job.end, job.partial), (2480 * pp.MB, True))
+        row = pf.snapshot()["jobs"][0]
+        self.assertIn("first 2.4 GB of 3.9 GB", pp.render_status({**pp.status_data(self.cfg, pf),
+                                                                   "jobs": [row]}))
+        # Once it plays, the whole file is read.
+        pf.submit(path, start=0, prio=pp.PRIO_PLAYING, owner=path)
+        self.assertEqual((job.end, job.partial), (None, False))
+
+    def test_too_little_room_for_a_useful_start_skips_the_file(self):
+        path = os.path.join(self.mnt, "film.mkv")
+        with open(path, "wb") as f:
+            f.truncate(4000 * pp.MB)
+        self.cfg.min_free = 10 * pp.MB
+        pf = pp.Prefetcher(self.cfg)
+        usage = mock.Mock(free=510 * pp.MB)
+        with mock.patch.object(pp.shutil, "disk_usage", return_value=usage):
+            self.assertIsNone(pf.plan_read(path, 0, None))  # under the 1 GB minimum
+            self.cfg.partial_min = 0  # turned off
+            usage.free = 2510 * pp.MB
+            self.assertIsNone(pf.plan_read(path, 0, None))
+            self.assertFalse(pf.submit(path, prio=pp.PRIO_ON_DECK))
 
     def test_rejects_unsafe_values(self):
         for bad in ({"host": "a.example; rm -rf /"}, {"user": "me me"}, {"port": "0"},
