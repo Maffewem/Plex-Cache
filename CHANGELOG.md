@@ -3,6 +3,12 @@
 The version is shown on the status page (`/plexcache/`) and by
 `python3 /opt/plex-precache/plex_precache.py --version`.
 
+## 1.6.0 (28 Dec 2026)
+
+- A film or episode too big for the space left is no longer skipped: as much of its start as fits is cached, plus the last 16 MB where the file's index can be. It starts playing without the initial buffering, and the rest downloads as it's watched. This applies to Pre-cache now, upcoming episodes and Continue Watching. Caching now shows "first 12 GB of 30 GB" for these, and the search panel says so before you pick. Set the minimum worth caching under Settings (1024 MB by default; 0 turns it off).
+- Downloads, including the one for what's playing, now wait while the disk is below its free-space floor instead of filling it, since rclone can't free space held by a file that's open. Caching now shows "waiting for disk space".
+- Speculative downloads now also respect the cache size (`CACHE_MAX_SIZE`), not just free disk.
+
 ## 1.5.2 (26 Dec 2026)
 
 - Fixed: the Plex-Cache tile on the Swizzin panel showed no icon, because the image was copied to a folder the panel doesn't serve.

@@ -251,8 +251,12 @@ rclone handles this:
   episode that has just been cached was read recently, so it's among the last
   to go.
 - **No pre-caching into a full disk.** The prefetcher won't start a
-  next-episode or On Deck download that would take free disk below
-  `min_free_gb`.
+  next-episode, On Deck or Pre-cache now download that would take free disk
+  below `min_free_gb` or the cache past `CACHE_MAX_SIZE`. A file too big for
+  the room left has only its start cached instead (at least
+  `partial_min_mb`), so it still starts without buffering; the rest is read as
+  it plays. Any download, the playing file's included, waits while free disk
+  is below `min_free_gb`, because rclone can't free space held by an open file.
 
 rclone checks these limits every minute, so the cache can briefly run over
 them. It can also stay over while the open files alone exceed the limit.
@@ -297,6 +301,7 @@ FS-Cache has no read-ahead or size controls, so rclone is the better choice.
 | `workers` | 2 | Files read at once; use 1 on a slow link |
 | `remember_hours` | 12 | Skip files fully cached this recently |
 | `min_free_gb` | 10 | Skip next-episode/On Deck reads that would leave less free on `cache_dir`'s disk |
+| `partial_min_mb` | 1024 | A file that doesn't fit has its start cached instead, if at least this much fits; the rest is read as it plays; 0 = skip it |
 | `stop_after_minutes` | 10 | Stop a download (and its upcoming episodes) once nothing has played it for this long; paused counts as playing; 0 = never |
 | `taper_mb_s` | 5 | Until then, cap those downloads at this many MB/s, easing off to nothing by the stop, so the link is free for whatever is watched next; 0 = full speed |
 | `state_file` | /var/lib/plex-precache/state.json | Where what has been cached, recent downloads and the 24-hour graphs are kept, so restarts and updates don't forget them; empty = don't keep |
